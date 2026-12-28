@@ -246,9 +246,9 @@ impl CodeBuf {
             }
         }
 
-        // What may be read before it is set has to stay where it is.
-        let first = live.first().cloned().unwrap_or(Vec::new());
-        let mut order: Vec<usize> = (0..count).filter(|it| !has(&first, *it)).collect();
+        // All that writes to the frame is seen here. So what seems to be read before it is set never is, on any way that the
+        // program can take: it is the part of an `Option` that `None` leaves out, say.
+        let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|it| u64::MAX.wrapping_sub(locals.get(*it).map(|it| it.uses).unwrap_or(0)));
         let mut saved = 0u32;
         let has_entry = work.stretches.iter().any(|it| it.code.iter().any(|it| it.pc == entry));

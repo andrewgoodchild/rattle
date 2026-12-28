@@ -2759,7 +2759,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.b.sub_const(RES_REG, FP, rh.depth);
                 }
                 if let Some(key) = direct {
-                    self.b.call_item(key);
+                    if key.kind == KIND_FUNCTION {
+                        let result = if !rh.is_word && rh.size > 0 { 1 << RES_REG } else { 0u32 };
+                        self.b.call_with(key, (1u32 << rcount as u32).wrapping_sub(1) | result);
+                    } else {
+                        self.b.call_item(key);
+                    }
                 } else {
                     self.b.emit(blr(X16));
                 }

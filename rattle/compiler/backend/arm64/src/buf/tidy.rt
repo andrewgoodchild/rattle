@@ -12,6 +12,7 @@ use super::{BranchKind, BranchPatch, CodeBuf, Fixup, FixupKind, KIND_DISPATCH, K
 use super::copies::{COPY, DATA, DEST, LEFT, NO_GPR, RIGHT, fields};
 use crate::arm64::*;
 
+mod route;
 mod settle;
 
 const NONE: usize = usize::MAX;
@@ -24,10 +25,8 @@ const KEPT: u32 = 0x7ff8_0000;
 const SAVED: u32 = 0x03f8_0000;
 /// The registers that every function keeps to itself: the thread, the image, the end of the stack, and the frame.
 const ROOTS: u32 = (1 << TLS_REG) | (1 << BASE_REG) | (1 << LIMIT_REG) | (1 << FP);
-/// What a call of a function may read: arguments, the place for the result, a table, and where to go.
-const ARGUMENTS: u32 = 0x1ff | (1 << X14) | (1 << X16) | ROOTS;
-/// What the caller may read after a return.
-const RESULTS: u32 = KEPT | 0x1ff;
+/// What the caller may read after a return. Any result that isn't in X0 is in memory.
+const RESULTS: u32 = KEPT | 1;
 
 /// How an instruction uses registers. `THIRD` is the addend of a MADD.
 const THIRD: u32 = 64;
@@ -153,7 +152,7 @@ fn effect_of(it: &Ins, fixups: &[Fixup], patches: &[BranchPatch]) -> Effect {
             if !link && kind == KIND_RUNTIME && (fixup.target.id == RT_OVERFLOW || fixup.target.id == RT_PANIC) {
                 return Effect { sets: 0, uses: 0, is_pure: false, is_known: true };
             }
-            let uses = if kind == KIND_FUNCTION || kind == KIND_DISPATCH { ARGUMENTS } else { !SAVED };
+            let uses = if kind == KIND_FUNCTION || kind == KIND_DISPATCH { fixup.reads | (1 << X16) | ROOTS } else { !SAVED };
             return Effect { sets: 0, uses, is_pure: false, is_known: false };
         }
     }
@@ -883,19 +882,28 @@ impl CodeBuf {
         self.far.clear();
         let (stretches, heads) = self.cut();
         let mut work = Code { stretches, heads, patches: &mut self.patches, fixups: &self.fixups, changed: false };
-        for _ in 0..3 {
+        // Once the code is short, more tests can be seen to be of what was just set.
+        for _ in 0..2 {
+            for _ in 0..3 {
+                work.changed = false;
+                work.find_live();
+                work.find_bits();
+                work.forward();
+                work.test_flags();
+                work.find_live();
+                work.backward();
+                work.find_live();
+                work.sink();
+                if !work.changed { break; }
+            }
             work.changed = false;
             work.find_live();
-            work.find_bits();
-            work.forward();
-            work.test_flags();
-            work.find_live();
-            work.backward();
-            work.find_live();
-            work.sink();
+            work.route();
             if !work.changed { break; }
         }
+        work.straighten();
         let Code { stretches, heads, .. } = work;
+        self.labels.resize(heads.len(), None);
         self.join(&stretches, &heads);
     }
 

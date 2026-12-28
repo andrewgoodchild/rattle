@@ -72,7 +72,12 @@ pub struct Fixup {
     pub word_idx: usize,
     pub target: ItemKey,
     pub kind: FixupKind,
+    /// For a call, which of X0 to X8 and X14 the other function may read, with a bit for each.
+    pub reads: u32,
 }
+
+/// What a call may read if nothing more is known: arguments, the place for the result, and a table.
+pub const ANY_ARGUMENTS: u32 = 0x1ff | (1 << X14);
 
 #[derive(Clone, Copy)]
 enum BranchKind {
@@ -305,6 +310,7 @@ impl CodeBuf {
             word_idx,
             target,
             kind: FixupKind::U32Offset { rd, addend },
+            reads: ANY_ARGUMENTS,
         });
     }
 
@@ -319,6 +325,7 @@ impl CodeBuf {
                 word_idx,
                 target,
                 kind: FixupKind::AdrpAdd { rd, addend },
+                reads: ANY_ARGUMENTS,
             });
         } else {
             self.load_item_offset(rd, target, addend);
@@ -329,7 +336,7 @@ impl CodeBuf {
     fn branch_to(&mut self, target: ItemKey, link: bool) {
         if self.short_branches {
             let word_idx = self.words.len();
-            self.fixups.push(Fixup { word_idx, target, kind: FixupKind::Branch { link } });
+            self.fixups.push(Fixup { word_idx, target, kind: FixupKind::Branch { link }, reads: ANY_ARGUMENTS });
             self.emit(0);
         } else {
             self.load_item_addr(X16, target, 0);
@@ -343,6 +350,12 @@ impl CodeBuf {
 
     pub fn call_item(&mut self, target: ItemKey) {
         self.branch_to(target, true);
+    }
+
+    /// The same for a function that gets these registers and no others.
+    pub fn call_with(&mut self, target: ItemKey, reads: u32) {
+        self.call_item(target);
+        if let Some(it) = self.fixups.last_mut() { it.reads = reads; }
     }
 
     /// Call GOT import slot `slot` via `BaseReg + imports_start + 8 * slot` (or `BL ext_sym` in relocatable ELF mode).
@@ -359,6 +372,7 @@ impl CodeBuf {
                     extra: 0,
                 },
                 kind: FixupKind::CallExt,
+                reads: ANY_ARGUMENTS,
             });
             return;
         }
