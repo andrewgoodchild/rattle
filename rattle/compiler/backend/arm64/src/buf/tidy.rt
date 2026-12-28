@@ -218,9 +218,13 @@ struct Fact {
     bits: u32,
     /// A base, an index and its shift, with the versions of the two registers.
     sum: Option<(u32, u32, u32, u32, u32)>,
+    /// Another register with its version, and by how much that was shifted to the right.
+    high: Option<(u32, u32, u32)>,
+    /// The load that it comes from, if nothing was stored since, and the versions of the registers that lead there.
+    load: Option<(u32, u32, u32)>,
 }
 
-const UNKNOWN: Fact = Fact { version: 0, copy: 31, copied: 0, value: None, bits: 64, sum: None };
+const UNKNOWN: Fact = Fact { version: 0, copy: 31, copied: 0, value: None, bits: 64, sum: None, high: None, load: None };
 
 #[derive(Drop)]
 struct Facts {
@@ -244,6 +248,23 @@ impl Facts {
                 *it = Fact { version: it.version.wrapping_add(1), ..UNKNOWN };
             }
         }
+    }
+
+    /// Something was stored, or may have been.
+    fn stored(&mut self) {
+        self.regs.iter_mut().for_each(|it| it.load = None);
+    }
+
+    /// A load without the register that it goes to, and the versions of those that it reads.
+    fn loading(&self, w: u32) -> (u32, u32, u32) {
+        let index = if usage(w) & RIGHT != 0 { self.get((w >> 16) & 31).version } else { 0 };
+        (w & !31, self.get((w >> 5) & 31).version, index)
+    }
+
+    /// A register that has what this load would give.
+    fn loaded(&self, w: u32) -> Option<u32> {
+        let own = Some(self.loading(w));
+        self.regs.iter().position(|it| it.load == own).map(|it| it as u32)
     }
 
     fn source(&self, reg: u32) -> u32 {
@@ -307,8 +328,30 @@ fn folded(w: u32, facts: &Facts) -> u32 {
         }
         return w;
     }
+    // A remainder: what is left of a number without its high bits
+    if w & 0xffe0_8000 == 0x9b00_8000 {
+        let from = (w >> 10) & 31;
+        if let (Some((source, version, shift)), Some(by)) = (facts.get(rn).high, facts.value(rm)) {
+            if shift != 0 && source == from && facts.get(from).version == version && by == 1u64.wrapping_shl(shift) {
+                return ubfm64(rd, from, 0, shift.wrapping_sub(1));
+            }
+        }
+        return w;
+    }
+    if plain == mul(0, 0, 0) {
+        for (a, b) in [(rn, rm), (rm, rn)] {
+            if let Some(by) = facts.value(b) {
+                if a != 31 && by.is_power_of_two() { return lsl_or_move(rd, a, by.trailing_zeros()); }
+            }
+        }
+        return w;
+    }
     let Some(value) = facts.value(rm) else { return w; };
     if rm == 31 { return w; }
+    if plain == udiv(0, 0, 0) && rn != 31 && value.is_power_of_two() {
+        let shift = value.trailing_zeros();
+        return if shift == 0 { mov_reg(rd, rn) } else { lsr_imm(rd, rn, shift) };
+    }
     if plain == lslv(0, 0, 0) && rn != 31 { return lsl_imm(rd, rn, (value & 63) as u32); }
     if plain == lsrv(0, 0, 0) && rn != 31 { return lsr_imm(rd, rn, (value & 63) as u32); }
     // Less a small number below zero is as much as more, with the same flags.
@@ -323,6 +366,10 @@ fn folded(w: u32, facts: &Facts) -> u32 {
         }
     }
     w
+}
+
+fn lsl_or_move(rd: u32, rn: u32, shift: u32) -> u32 {
+    if shift == 0 { mov_reg(rd, rn) } else { lsl_imm(rd, rn, shift) }
 }
 
 /// A load or a store through a register that was just made of a base and an index.
@@ -368,6 +415,12 @@ fn sum_of(w: u32, facts: &Facts) -> Option<(u32, u32, u32, u32, u32)> {
         return Some((rn, 31, own, base, 0));
     }
     None
+}
+
+fn high_of(w: u32, facts: &Facts) -> Option<(u32, u32, u32)> {
+    let rn = (w >> 5) & 31;
+    if w & 0xffc0_fc00 != 0xd340_fc00 || rn == 31 { return None; }
+    Some((rn, facts.get(rn).version, (w >> 16) & 63))
 }
 
 fn bits_of(w: u32, facts: &Facts) -> u32 {
@@ -540,10 +593,15 @@ impl<'a> Code<'a> {
     fn test_flags(&mut self) {
         for stretch in &self.stretches {
             for (k, it) in stretch.code.iter().enumerate() {
-                let Some(BranchKind::Test(nonzero)) = self.patches.get(it.patch).map(|it| it.kind) else { continue; };
+                let (reg, nonzero) = match self.patches.get(it.patch).map(|it| it.kind) {
+                    Some(BranchKind::Test(nonzero)) => (X0, nonzero),
+                    Some(BranchKind::Cbz(rt)) => (rt, false),
+                    Some(BranchKind::Cbnz(rt)) => (rt, true),
+                    _ => continue,
+                };
                 for before in stretch.code.iter().take(k).rev() {
                     let word = before.word;
-                    if before.patch == NONE && word & 0xffff_0fff == 0x9a9f_07e0 {
+                    if before.patch == NONE && word & 0xffff_0fff == 0x9a9f_07e0 | reg {
                         let code = (word >> 12) & 15;
                         if let Some(patch) = self.patches.get_mut(it.patch) {
                             patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
@@ -552,7 +610,7 @@ impl<'a> Code<'a> {
                         break;
                     }
                     let what = effect_of(before, self.fixups, self.patches);
-                    if before.patch != NONE || !what.is_known || before.is_fixed || what.sets & (FLAGS | bit(X0)) != 0 { break; }
+                    if (before.patch != NONE && reg == X0) || !what.is_known || before.is_fixed || what.sets & (FLAGS | bit(reg)) != 0 { break; }
                     // (those that `effect` says nothing of may be comparisons)
                     if usage(word) & NO_GPR != 0 { break; }
                 }
@@ -575,13 +633,21 @@ impl<'a> Code<'a> {
             for k in 0..code.len() {
                 let Some(mut it) = code.get(k).copied() else { continue; };
                 let what = effect_of(&it, self.fixups, self.patches);
-                if it.patch != NONE { continue; }
+                if it.patch != NONE {
+                    if self.test_source(&it, &facts) {
+                        // It is never taken.
+                        if let Some(slot) = code.get_mut(k) { *slot = Ins { patch: NONE, word: mov_reg(X0, X0), ..it }; }
+                    }
+                    continue;
+                }
                 if it.is_fixed {
                     if what.is_known { facts.forget(what.sets); } else { facts.forget(!KEPT); }
+                    facts.stored();
                     continue;
                 }
                 if !what.is_known {
                     facts.forget(!KEPT);
+                    facts.stored();
                     continue;
                 }
                 let how = usage(it.word);
@@ -594,10 +660,19 @@ impl<'a> Code<'a> {
                     // A store of zero needs no register.
                     if how & DATA != 0 && facts.value(it.word & 31) == Some(0) { it.word |= 31; }
                 }
+                let mut load = None;
+                if is_load(it.word) && how & PAIR == 0 {
+                    match facts.loaded(it.word) {
+                        Some(reg) => it.word = mov_reg(it.word & 31, reg),
+                        None => load = Some(facts.loading(it.word)),
+                    }
+                } else if how & DATA != 0 || how & NO_GPR != 0 {
+                    facts.stored();
+                }
                 if it.word & 0xffe0_fc1f == cmp_reg(0, 0) {
                     let (left, right) = ((it.word >> 5) & 31, (it.word >> 16) & 31);
                     if let Some(value) = facts.value(left) {
-                        if value < 4096 && right != 31 && self.swap(&code, k) {
+                        if value < 4096 && right != 31 && self.swap(i, &code, k) {
                             it.word = cmp_imm(right, value as u32);
                         }
                     }
@@ -610,6 +685,8 @@ impl<'a> Code<'a> {
                     value: computed(it.word, &facts),
                     bits: bits_of(it.word, &facts),
                     sum: sum_of(it.word, &facts),
+                    high: high_of(it.word, &facts),
+                    load,
                 };
                 facts.forget(what.sets);
                 if how & DEST != 0 && how & PAIR == 0 && rd != 31 {
@@ -617,7 +694,9 @@ impl<'a> Code<'a> {
                         // A register isn't a copy or a sum of what it was before.
                         let is_own = fact.copy == rd;
                         let sum = fact.sum.filter(|it| it.0 != rd && it.1 != rd);
-                        *slot = Fact { version: slot.version, copy: if is_own { 31 } else { fact.copy }, sum, ..fact };
+                        let high = fact.high.filter(|it| it.0 != rd);
+                        let load = fact.load.filter(|it| (it.0 >> 5) & 31 != rd && (usage(it.0) & RIGHT == 0 || (it.0 >> 16) & 31 != rd));
+                        *slot = Fact { version: slot.version, copy: if is_own { 31 } else { fact.copy }, sum, high, load, ..fact };
                     }
                 }
                 if let Some(slot) = code.get_mut(k) {
@@ -629,13 +708,40 @@ impl<'a> Code<'a> {
         }
     }
 
+    /// Has a branch test the register that what it tests is a copy of. It tells whether the branch is never taken.
+    fn test_source(&mut self, it: &Ins, facts: &Facts) -> bool {
+        let Some(patch) = self.patches.get_mut(it.patch) else { return false; };
+        let (reg, nonzero) = match patch.kind {
+            BranchKind::Test(nonzero) => (X0, nonzero),
+            BranchKind::Cbz(rt) => (rt, false),
+            BranchKind::Cbnz(rt) => (rt, true),
+            _ => return false,
+        };
+        if let Some(value) = facts.value(reg) {
+            if (value != 0) != nonzero {
+                self.changed = true;
+                return true;
+            }
+        }
+        let from = facts.source(reg);
+        if from != reg {
+            patch.kind = if nonzero { BranchKind::Cbnz(from) } else { BranchKind::Cbz(from) };
+            self.changed = true;
+        }
+        false
+    }
+
     /// Turns the branch behind a comparison around, if that is all that needs the flags.
-    fn swap(&mut self, code: &[Ins], k: usize) -> bool {
+    fn swap(&mut self, i: usize, code: &[Ins], k: usize) -> bool {
         let Some(next) = code.get(k.wrapping_add(1)).copied() else { return false; };
         // (`live` may be from before the last change, but no change adds a use of the flags)
         if self.live_at(self.target(&next)) & FLAGS != 0 { return false; }
         for j in k.wrapping_add(2).. {
-            let Some(it) = code.get(j) else { return false; };
+            let Some(it) = code.get(j) else {
+                let falls = self.stretches.get(i).map(|it| it.falls).unwrap_or(false);
+                if !falls || self.live_at(i.wrapping_add(1)) & FLAGS != 0 { return false; }
+                break;
+            };
             let what = effect_of(it, self.fixups, self.patches);
             if what.uses & FLAGS != 0 { return false; }
             if it.patch != NONE && self.live_at(self.target(it)) & FLAGS != 0 { return false; }
