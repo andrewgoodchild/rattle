@@ -183,6 +183,23 @@ def check_target_cfg(compiler, folder, args):
     print(f'target_cfg {args[0]} OK', flush=True)
 
 
+def check_cold_paths(compiler, folder, args):
+    """A failure that two ways lead to, with the real library."""
+    lib = TESTS.parents[2] / 'library'
+    crates = {'core': '', 'os': ',core', 'global': ',core', 'access': ',core,os',
+              'alloc': ',core,global', 'heap': ',core,os,access,alloc',
+              'std': ',core,os,access,heap,global,alloc'}
+    binary = folder / 'cold_paths'
+    sp.run([compiler, 'build', '--unproved', '--target', 'arm64-macos', *args,
+            '--crate-name', 'app', '--output', binary, '--library-crates', ','.join(crates),
+            *(f'{name}={lib}/{name}/src/lib.rt{uses}' for name, uses in crates.items()),
+            f'app={TESTS}/cold_paths/src/main.rt,core,os,std'], cwd=folder, check=True, timeout=90)
+    run = sp.run([binary], cwd=folder, capture_output=True, timeout=30)
+    if run.returncode != 77:
+        raise SystemExit(f'cold_paths {args}: exit={run.returncode}, not 77, {run.stderr!r}')
+    print(f'cold_paths {args[0]} OK', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('compiler', type=Path)
@@ -200,6 +217,7 @@ def main():
             check_casts(compiler, Path(temp), args)
             check_trait_objects(compiler, Path(temp), args)
             check_target_cfg(compiler, Path(temp), args)
+            check_cold_paths(compiler, Path(temp), args)
 
 
 if __name__ == '__main__':

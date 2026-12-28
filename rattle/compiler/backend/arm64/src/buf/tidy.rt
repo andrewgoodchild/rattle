@@ -55,7 +55,7 @@ struct Stretch {
     live: u32,
     /// How many bits each register may need where it starts.
     bits: [u32; 32],
-    /// Whether it only ends the program, and one branch leads to it.
+    /// Whether it only ends the program. One branch leads to it at first, but `route` may add others.
     is_cold: bool,
 }
 
@@ -179,6 +179,17 @@ fn ends(it: &Ins, fixups: &[Fixup], patches: &[BranchPatch]) -> bool {
         if let FixupKind::Branch { link } = fixup.kind { return !link; }
     }
     it.word == RET || it.word & 0xffe0_001f == 0xd420_0000 || it.word & 0xffff_fc1f == 0xd61f_0000
+}
+
+/// The most instructions that a failure may have.
+const SHORT_FAILURE: usize = 12;
+
+/// Whether this is the last instruction of a failure, which ends the program.
+fn fails(it: &Ins, fixups: &[Fixup]) -> bool {
+    it.word & 0xffe0_001f == 0xd420_0000 || match fixups.get(it.fixup) {
+        Some(it) => matches!(it.kind, FixupKind::Branch { link: false }) && it.target.kind == KIND_RUNTIME,
+        None => false,
+    }
 }
 
 fn inverted(kind: BranchKind) -> Option<BranchKind> {
@@ -482,6 +493,34 @@ impl<'a> Code<'a> {
 
     fn live_at(&self, stretch: usize) -> u32 {
         self.stretches.get(stretch).map(|it| it.live).unwrap_or(ALL)
+    }
+
+    /// How many ways lead to each stretch: branches, and the end of the one above it.
+    #[partial]
+    fn ways(&self) -> Vec<usize> {
+        let mut ways = vec![0usize; self.stretches.len()];
+        for (i, stretch) in self.stretches.iter().enumerate() {
+            for it in &stretch.code {
+                if let Some(slot) = ways.get_mut(self.target(it)) { *slot = slot.wrapping_add(1); }
+            }
+            if stretch.falls {
+                if let Some(slot) = ways.get_mut(i.wrapping_add(1)) { *slot = slot.wrapping_add(1); }
+            }
+        }
+        ways
+    }
+
+    /// Finds the failures that are behind the other code already. `settle` puts them there, and `cut` only sees those that
+    /// a branch goes around.
+    #[partial]
+    fn find_cold(&mut self) {
+        let ways = self.ways();
+        let fixups = self.fixups;
+        for (it, ways) in self.stretches.iter_mut().zip(ways.iter()).skip(1) {
+            if it.falls || *ways != 1 || it.code.len() > SHORT_FAILURE { continue; }
+            if it.code.iter().any(|it| it.patch != NONE) { continue; }
+            if it.code.last().map(|it| fails(it, fixups)).unwrap_or(false) { it.is_cold = true; }
+        }
     }
 
     /// What is live behind a stretch.
@@ -827,17 +866,19 @@ impl<'a> Code<'a> {
         true
     }
 
-    /// Moves what only a failure needs to where that is.
+    /// Moves what only a failure needs to where that is, but only if no other way leads there: that would run it too.
     #[partial]
     fn sink(&mut self) {
+        let ways = self.ways();
         for i in 0..self.stretches.len() {
+            // (it looks at the code, so this comes before that is taken)
+            let mut live = self.live_behind(i);
             let mut code = match self.stretches.get_mut(i) {
                 Some(it) => std::mem::take(&mut it.code),
                 None => continue,
             };
             // What is live behind each instruction.
             let mut behind = vec![0u32; code.len()];
-            let mut live = self.live_behind(i);
             for k in (0..code.len()).rev() {
                 if let Some(slot) = behind.get_mut(k) { *slot = live; }
                 live = self.before(&code, k, live);
@@ -847,6 +888,7 @@ impl<'a> Code<'a> {
                 let Some(exit) = code.get(e).copied() else { continue; };
                 let cold = self.target(&exit);
                 if cold == NONE || !self.stretches.get(cold).map(|it| it.is_cold).unwrap_or(false) { continue; }
+                if ways.get(cold).copied() != Some(1) { continue; }
                 let after = behind.get(e).copied().unwrap_or(ALL);
                 let own = effect_of(&exit, self.fixups, self.patches);
                 let (mut used, mut set) = (own.uses, 0);
@@ -1013,6 +1055,7 @@ impl CodeBuf {
         self.far.clear();
         let (stretches, heads) = self.cut();
         let mut work = Code { stretches, heads, patches: &mut self.patches, fixups: &self.fixups, changed: false };
+        work.find_cold();
         // Once the code is short, more tests can be seen to be of what was just set.
         for _ in 0..2 {
             for _ in 0..3 {
@@ -1081,15 +1124,11 @@ impl CodeBuf {
         let patch = self.patches.get(code.get(pc)?.patch)?;
         if let BranchKind::B = patch.kind { return None; }
         let end = (*self.labels.get(patch.label)?)?;
-        if end <= pc.wrapping_add(1) || end > pc.wrapping_add(12) { return None; }
+        if end <= pc.wrapping_add(1) || end > pc.wrapping_add(SHORT_FAILURE) { return None; }
         for k in pc.wrapping_add(1)..end {
             if *entries.get(k)? != 0 || code.get(k)?.patch != NONE { return None; }
         }
         let last = code.get(end.wrapping_sub(1))?;
-        let is_end = last.word & 0xffe0_001f == 0xd420_0000 || match self.fixups.get(last.fixup) {
-            Some(it) => matches!(it.kind, FixupKind::Branch { link: false }) && it.target.kind == KIND_RUNTIME,
-            None => false,
-        };
-        if is_end { Some(end) } else { None }
+        if fails(last, &self.fixups) { Some(end) } else { None }
     }
 }

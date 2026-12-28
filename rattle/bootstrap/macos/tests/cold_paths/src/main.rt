@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+//! Two ways lead to the call of `die`: from the first test, and from the copy of that test that the end of the loop gets.
+//! What only the second one computes must not move to where both lead.
+//! The exit code is 77, which `y` is before the loop has changed it.
+
+use std::process::ExitCode;
+
+#[inline(never)]
+fn die(y: u64) -> ! {
+    std::process::exit(y as i32)
+}
+
+#[inline(never)]
+fn run(first: u64, limit: u64, z: u64) -> u64 {
+    let mut x = 0u64;
+    let mut y = first;
+    loop {
+        if x >= limit { die(y); }
+        x = x.wrapping_add(z);
+        y = x ^ z;
+    }
+}
+
+fn main() -> ExitCode {
+    run(77, 0, 9);
+    ExitCode::from(1)
+}
