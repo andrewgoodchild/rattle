@@ -345,6 +345,10 @@ pub fn sbfm64(rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
     0x9340_0000 | ((immr & 63) << 16) | ((imms & 63) << 10) | rd_rn(rd, rn)
 }
 
+pub fn bfm64(rd: u32, rn: u32, immr: u32, imms: u32) -> u32 {
+    0xB340_0000 | ((immr & 63) << 16) | ((imms & 63) << 10) | rd_rn(rd, rn)
+}
+
 pub fn uxt(w: Width, rd: u32, rn: u32) -> u32 {
     match w {
         Width::B8 => ubfm64(rd, rn, 0, 7),

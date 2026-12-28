@@ -85,6 +85,8 @@ impl<'a> Code<'a> {
                 let (left, right) = ((w >> 5) & 31, (w >> 16) & 31);
                 flags = if w & 0xffc0_001f == cmp_imm(0, 0) && left != 31 {
                     facts.value(left).map(|it| (it, ((w >> 10) & 4095) as u64))
+                } else if w & 0xffc0_001f == cmn_imm(0, 0) && left != 31 {
+                    facts.value(left).map(|it| (it, 0u64.wrapping_sub(((w >> 10) & 4095) as u64)))
                 } else if w & 0xffe0_fc1f == cmp_reg(0, 0) {
                     match (facts.value(left), facts.value(right)) {
                         (Some(a), Some(b)) => Some((a, b)),
