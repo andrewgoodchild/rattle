@@ -36,12 +36,9 @@ fn remove_dead(
         let w = *instruction;
         let usage = fields(w);
         if usage == 0 {
-            // MIR conditional successors only receive stack slots and
-            // preserved registers. X0 is needed for a register test only.
-            let preserved = u32::MAX << 18;
+            // Any register but X0 can have a local behind a conditional.
             live = match tests.get(i).copied() {
-                Some(1) => preserved | (1 << X0),
-                Some(2) => preserved,
+                Some(2) => u32::MAX & !(1 << X0),
                 _ => u32::MAX,
             };
         }

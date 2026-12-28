@@ -175,6 +175,7 @@ pub fn arm64_image_with_crossings(
         arguments.dynamic_linker,
         effective_soname(arguments),
         program.limits,
+        pool.threads(),
     )
 }
 

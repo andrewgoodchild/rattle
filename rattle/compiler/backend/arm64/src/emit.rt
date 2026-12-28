@@ -2882,6 +2882,7 @@ fn overflowing(short_branches: bool, relocatable: bool) -> CodeBuf {
 /// Compile one monomorphized MIR `Function` at `callee`'s arguments into an ARM64 `CodeBuf`, or the
 /// body of one of its openings.
 #[partial]
+/// The code still needs `finish`.
 pub fn compile_function(
     types: &mut Types<'_>,
     func: &Function<'_>,
@@ -3030,8 +3031,7 @@ fn compile_body(
     ctx.b.relocatable = relocatable;
     if is_opened {
         ctx.emit_opened(&body, cursor, return_depth, levels, frame_total)?;
-        ctx.b.simplify_copies();
-        ctx.b.resolve_labels();
+        ctx.b.leave(Rest::Code);
         return Ok(ctx.b);
     }
 
@@ -3103,11 +3103,11 @@ fn compile_body(
 
     ctx.emit_body(&func.body, cursor)?;
     // An opening's body has its own code, which finds the locals in this frame.
-    if ctx.next_opening == 0 {
-        let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
-        ctx.b.promote(entry, &ranges);
-    }
-    ctx.b.simplify_copies();
-    ctx.b.resolve_labels();
+    let rest = if ctx.next_opening == 0 {
+        Rest::Locals(entry, ctx.homes.iter().map(|h| (h.depth, h.size)).collect())
+    } else {
+        Rest::Code
+    };
+    ctx.b.leave(rest);
     Ok(ctx.b)
 }

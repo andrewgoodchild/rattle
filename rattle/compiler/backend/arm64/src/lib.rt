@@ -87,6 +87,8 @@ use layout::{Concrete, ItemMap, Types};
 use limits::CompilationConfig;
 use mir::{Constant, Declaration, Generics, PackedDeclaration, PackedFunction, Static};
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::thread;
 
 pub(crate) fn align_up(v: u64, align: u64) -> u64 {
     let a = align.max(1);
@@ -264,6 +266,7 @@ pub fn compile_program_for_with_linker(
         None,
         limits,
         true,
+        1,
     )
 }
 
@@ -294,6 +297,7 @@ pub fn compile_program_with_crossings(
         None,
         limits,
         true,
+        1,
     )
 }
 
@@ -323,6 +327,7 @@ pub fn compile_program_with_crossings_and_linker(
         None,
         limits,
         true,
+        1,
     )
 }
 
@@ -340,6 +345,7 @@ pub fn compile_with_options(
     dynamic_linker: Option<&str>,
     soname: Option<&str>,
     limits: CompilationConfig,
+    threads: usize,
 ) -> Result<Vec<u8>, String> {
     emit_program(
         os,
@@ -354,6 +360,7 @@ pub fn compile_with_options(
         soname,
         limits,
         true,
+        threads,
     )
 }
 
@@ -381,6 +388,28 @@ fn enqueue_runtime_from_relocs(interner: &mut Interner, enc: &EncodedData) {
         }
         i = i.wrapping_add(1);
     }
+}
+
+/// Runs the last passes over all code, on so many threads. They look at one function at a time, so the result is the same.
+#[partial]
+fn finish_all(items: &mut Vec<(ItemKey, CodeBuf)>, threads: usize) {
+    let mut left: Vec<(usize, &mut CodeBuf)> = items.iter_mut().map(|it| (it.1.words.len(), &mut it.1)).collect();
+    // The longest are taken first.
+    left.sort_by_key(|it| it.0);
+    let left = Mutex::new(left);
+    let work = || loop {
+        let next = left.lock().pop();
+        match next {
+            Some((_, buf)) => buf.finish(),
+            None => break,
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..threads.min(64) {
+            scope.spawn(&work);
+        }
+        work();
+    });
 }
 
 /// Leads each dispatch to the witnesses that were found since the last time. Says whether there were
@@ -457,6 +486,7 @@ fn emit_program(
     soname: Option<&str>,
     limits: CompilationConfig,
     short_branches: bool,
+    threads: usize,
 ) -> Result<Vec<u8>, String> {
     let is_linux = matches!(os, Arm64Os::Linux);
     let armv80_atomics = matches!(cpu, Arm64Cpu::Armv80A);
@@ -1152,6 +1182,8 @@ fn emit_program(
         }
     }
 
+    finish_all(&mut code_items, threads);
+
     for (key, targets) in &dispatches {
         let buf = dispatch::emit_dispatch(targets.as_slice(), short_branches, relocatable);
         code_items.push((*key, buf));
@@ -1243,6 +1275,7 @@ fn emit_program(
             soname,
             limits,
             false,
+            threads,
         );
     }
 

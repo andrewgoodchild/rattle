@@ -1710,7 +1710,7 @@ impl Arm64Incremental {
                         };
                         let func = entry.pf.get();
                         let mut tmp = Interner::new();
-                        let buf = emit::compile_function(
+                        let mut buf = emit::compile_function(
                             &mut types,
                             &func,
                             &callee,
@@ -1721,6 +1721,7 @@ impl Arm64Incremental {
                             short_branches,
                             false,
                         )?;
+                        buf.finish();
                         let code = translate_code_buf(
                             &buf,
                             &tmp,

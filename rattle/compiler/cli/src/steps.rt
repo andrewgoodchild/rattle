@@ -231,6 +231,7 @@ pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> 
         arguments.dynamic_linker,
         effective_soname(arguments),
         limits,
+        1,
     )?;
     let outcome = if matches!(arguments.crate_type, CrateType::Staticlib) {
         disk::write(arguments.output, &image)
