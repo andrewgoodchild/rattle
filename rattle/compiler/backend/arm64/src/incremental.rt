@@ -2618,6 +2618,7 @@ impl Arm64Incremental {
             &data_bytes,
             &imports,
             active_dylibs,
+            &[],
         )?;
         Ok(Some(image))
     }

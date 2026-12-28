@@ -553,6 +553,7 @@ fn emit_program(
     for unit in crates {
         for f in unit.functions() {
             funcs.insert(f.id().to_bits(), f.item());
+            decl_names.insert(f.id().to_bits(), f.name());
         }
         for d in unit.declarations() {
             let decl = d.item().get();
@@ -1869,6 +1870,30 @@ fn emit_program(
     } else {
         &[]
     };
+    // The names of the functions, for profilers and debuggers.
+    let mut names: Vec<ExportedSymbol> = Vec::new();
+    i = 0;
+    while i < code_items.len() {
+        if let (Some((key, buf)), Some(&rel)) = (code_items.get(i), text_rel.get(i)) {
+            let name = if key.kind == KIND_FUNCTION {
+                interner
+                    .callees
+                    .get(key.id as usize)
+                    .and_then(|callee| decl_names.get(&callee.id.to_bits()))
+                    .map(|name| String::from(name.as_str()))
+            } else {
+                Some(format!("rattle::item::{}::{}", key.kind, key.id))
+            };
+            if let Some(name) = name {
+                names.push(ExportedSymbol {
+                    name,
+                    offset: layout.text_start.wrapping_add(rel),
+                    size: buf.byte_len(),
+                });
+            }
+        }
+        i = i.wrapping_add(1);
+    }
     if is_library {
         let default_install = format!("lib{main_crate}.dylib");
         let install_name = soname.unwrap_or(default_install.as_str());
@@ -1882,6 +1907,7 @@ fn emit_program(
             &imports,
             active_dylibs,
             install_name,
+            &names,
         )?;
         return Ok(image);
     }
@@ -1894,5 +1920,6 @@ fn emit_program(
         &data_bytes,
         &imports,
         active_dylibs,
+        &names,
     )
 }
