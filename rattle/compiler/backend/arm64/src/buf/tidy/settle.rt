@@ -15,6 +15,9 @@ const CHOICES: [u32; 24] = [
     X17, X15, X14, X13, X7, X6, X5, X4, X3, X2, X8, X12, X11, X10, X9, X1, X0, X19, X20, X21, X22, X23, X24, X25,
 ];
 
+/// The largest frame that this looks at. Its tables grow with the square of the number of locals.
+const MOST: u64 = 1 << 18;
+
 /// What a register that a call must keep costs, next to one use of a local.
 const SAVING: u64 = 3;
 
@@ -156,7 +159,7 @@ impl CodeBuf {
     /// `entry` is where the function has its frame, and `ranges` has the place and the size of each local.
     #[partial]
     pub fn settle(&mut self, entry: usize, ranges: &[(u64, u64)]) {
-        if self.variable_sp || self.frame > 32768 || ranges.is_empty() { return; }
+        if self.variable_sp || self.frame > MOST || ranges.is_empty() { return; }
         let frame = self.frame;
         let mut slots = slots_of(frame, ranges, &self.escaped);
         let (stretches, heads) = self.cut();
