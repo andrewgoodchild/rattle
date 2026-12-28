@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 // Keep frequently used, non-addressed frame locations in registers. This works
 // on the emitter's own instructions before local and image relocations are set.

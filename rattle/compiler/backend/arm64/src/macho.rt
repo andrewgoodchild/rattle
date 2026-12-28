@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! 16 KiB Apple Silicon 64-bit Mach-O executable emitter with `LC_DYLD_CHAINED_FIXUPS`,
 //! optional second `LC_LOAD_DYLIB` (e.g. `libantt_facade.dylib`), and embedded ad-hoc `LC_CODE_SIGNATURE`.

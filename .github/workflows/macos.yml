@@ -1,3 +1,4 @@
+# Modified in 2026 by andrewgoodchild: see CHANGES.md.
 # Builds the compiler on Apple Silicon from the last release, checks that it reproduces itself,
 # and runs the programs that it builds on ARM64 Linux, both static and with glibc and musl.
 name: macOS port

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #![dialect(Rust)]
 
 //! Two ways lead to the call of `die`: from the first test, and from the copy of that test that the end of the loop gets.

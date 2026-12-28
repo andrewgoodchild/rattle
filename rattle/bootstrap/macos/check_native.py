@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified in 2026 by andrewgoodchild: see CHANGES.md.
 """Run ARM64 engine regressions through the installed Rattle driver, without a network."""
 from pathlib import Path
 import argparse

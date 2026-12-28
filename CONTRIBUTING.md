@@ -1,11 +1,14 @@
 # Contributing
 
+> [!NOTE]
+> This guide comes from [`xymoxy/rattle`](https://github.com/xymoxy/rattle), and "we" is its maintainers. Send general work on the ARM64 port there. Open an issue in this repository for what [CHANGES.md](CHANGES.md) lists.
+
 Anthropic's [`anthropics/rattle`](https://github.com/anthropics/rattle) is a research preview and does not take contributions. This fork does, for the ARM64 port: macOS on Apple Silicon, ARM64 Linux and Android. It is not affiliated with Anthropic.
 
 ## Before you start
 
 - For a large change, open an issue first, so we can agree on the approach before you spend time on it.
-- Get a compiler from the [latest release](https://github.com/xymoxy/rattle/releases) and follow the [macOS quickstart](rattle/bootstrap/macos/README.md). Building from source takes hours; you rarely need to.
+- Get a compiler from the [latest release](https://github.com/xymoxy/rattle/releases) of `xymoxy/rattle` and follow the [macOS quickstart](rattle/bootstrap/macos/README.md). Building from source takes hours; you rarely need to.
 - Read [`skills/rattle/SKILL.md`](skills/rattle/SKILL.md) before writing `.rt` code, contracts or proofs, and [`skills/antt/SKILL.md`](skills/antt/SKILL.md) before writing `.antt`. Neither language is Rust, Lean or Agda.
 
 ## What a pull request needs
@@ -18,6 +21,7 @@ Anthropic's [`anthropics/rattle`](https://github.com/anthropics/rattle) is a res
    |---|---|
    | Anything under `rattle/` | `./rattle/bootstrap/macos/rattle-macos self-test` and `python3 -B rattle/bootstrap/macos/check_native.py build/rattle` |
    | The compiler | `python3 -B rattle/bootstrap/macos/rebuild_local.py`: the last two builds must match byte for byte |
+   | The ARM64 backend | `python3 -B rattle/bootstrap/macos/tests/arm64_fuzz/run_tests.py build/rattle` too |
    | ARM64 Linux output | `rattle/bootstrap/macos/tests/build_linux_tests.sh`, then `run_linux_tests.sh` on an ARM64 Linux machine |
    | `rattle/library/` or `rattle/compiler/backend/runtime/` | Say whether you ran their proofs. We run them before merging. |
 

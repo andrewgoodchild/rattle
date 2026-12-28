@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 use super::{BranchKind, COPY, DATA, DEST, LEFT, RIGHT, CodeBuf, fields};
 use crate::arm64::*;

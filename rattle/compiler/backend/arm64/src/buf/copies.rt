@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 // Copy propagation inside straight-line stretches. Unknown encodings and
 // branch targets end a stretch. Only a register-to-register MOV can be erased.
