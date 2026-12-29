@@ -41,7 +41,7 @@ The language, its logic and library, AnTT, the x86-64 backend and the x86 model 
 
 ## What is proved and tested
 
-Nothing that this fork adds is proved. AnTT's proofs cover a program down to its MIR, and all ARM64 code after that is only tested. On macOS, the compiler rebuilds itself byte for byte with these changes, and the tests pass. The ARM64 Linux tests pass in CI, but the ones for function pointers have not run there yet. Nothing has been run on Android.
+Nothing that this fork adds is proved. AnTT's proofs cover a program down to its MIR, and all ARM64 code after that is only tested. On macOS, the compiler rebuilds itself byte for byte with these changes, and the tests pass. The ARM64 Linux tests pass too: in CI, and those for function pointers in Docker on a Mac. Nothing has been run on Android.
 
 Two cases don't work when C calls a Rattle function. They didn't in `xymoxy/rattle` either:
 
