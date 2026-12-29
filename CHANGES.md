@@ -31,6 +31,10 @@ Anthropic's [ray tracer](rattle/examples/ray_tracer/README.md) at `-O3` takes 8 
 - `--crate-type cdylib` gets the `-O3` MIR passes. `staticlib` still doesn't.
 - `extern "C" fn` pointers work in both directions: Rattle code can call one that C gave it, and a pointer to one of C's own functions, such as `strlen`, can be called, kept or passed on. Before, neither compiled. An enum without fields goes to and from C as a number. The tests and the way C sees these enums are from [`disturbing/rattled`](https://github.com/disturbing/rattled) (commit `7ee74ad2d`).
 
+**A second compiler**
+
+- [`optimizing`](rattle/bootstrap/macos/optimizing/README.md) builds the ARM64 compiler of [`roscopeco/rattle`](https://github.com/roscopeco/rattle) beside ours, if you ask for it. Its programs are often faster, but C can't call them. Ours stays the default and doesn't depend on it.
+
 **Tests**
 
 - [`arm64_fuzz`](rattle/bootstrap/macos/tests/arm64_fuzz/run_tests.py) compares random programs with an interpreter, and runs in CI.

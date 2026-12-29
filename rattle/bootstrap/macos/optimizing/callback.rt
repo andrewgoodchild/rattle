@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Gives C a function to call, which this compiler refuses.
+
+unsafe extern "C" {
+    fn qsort(all: *mut i32, count: usize, size: usize, by: extern "C" fn(*const i32, *const i32) -> i32);
+}
+
+extern "C" fn by(a: *const i32, b: *const i32) -> i32 {
+    unsafe { *a - *b }
+}
+
+fn main() {
+    let mut all = [2, 1];
+    unsafe { qsort(all.as_mut_ptr(), 2, 4, by) };
+}

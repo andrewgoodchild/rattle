@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls a function of macOS's library, by its name and by a pointer.
+
+use std::println;
+
+unsafe extern "C" {
+    safe fn strlen(it: *const u8) -> usize;
+}
+
+fn main() {
+    let by_pointer: extern "C" fn(*const u8) -> usize = strlen;
+    println!("{} {}", strlen(b"four\0".as_ptr()), by_pointer(b"seven77\0".as_ptr()));
+}
