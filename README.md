@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **This is a fork, not the original Rattle.** Anthropic made [Rattle](https://github.com/anthropics/rattle), a research preview that is not maintained. [`xymoxy/rattle`](https://github.com/xymoxy/rattle) added the ARM64 port. This fork of `xymoxy/rattle` changes that port, and is not affiliated with Anthropic.
 >
-> **What has changed here:** faster ARM64 code by allocating registers over whole functions, `-O3` for C libraries, thread stacks that are freed on macOS, function names for profilers and debuggers, and a fuzzer. See [CHANGES.md](CHANGES.md) for the full list and what has been tested.
+> **What has changed here:** faster ARM64 code by allocating registers over whole functions, `-O3` for C libraries, C function pointers in both directions, thread stacks that are freed on macOS, function names for profilers and debuggers, a fuzzer, and an [optional second compiler](rattle/bootstrap/macos/optimizing/README.md) for macOS, whose programs are often faster. See [CHANGES.md](CHANGES.md) for the full list and what has been tested.
 
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
