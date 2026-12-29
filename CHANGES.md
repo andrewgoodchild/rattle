@@ -30,6 +30,10 @@ Anthropic's [ray tracer](rattle/examples/ray_tracer/README.md) at `-O3` takes 8 
 
 - `--crate-type cdylib` gets the `-O3` MIR passes. `staticlib` still doesn't.
 
+**A second compiler**
+
+- [`optimizing`](rattle/bootstrap/macos/optimizing/README.md) builds the ARM64 compiler of [`roscopeco/rattle`](https://github.com/roscopeco/rattle) beside ours, if you ask for it. Its programs are often faster, but C can't call them. Ours stays the default and doesn't depend on it.
+
 **Tests**
 
 - [`arm64_fuzz`](rattle/bootstrap/macos/tests/arm64_fuzz/run_tests.py) compares random programs with an interpreter, and runs in CI.
