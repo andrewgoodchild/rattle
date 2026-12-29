@@ -30,7 +30,7 @@ use crate::linux_runtime::{self, linux_base_imports};
 use crate::macho::{self, LayoutOffsets};
 use crate::runtime::{self, rt_key};
 use crate::{
-    Arm64Cpu, Arm64Os, align_up, dedup_non_empty, extract_crossing, is_all_zero, push_u64_le,
+    Arm64Cpu, Arm64Os, align_up, calls_c, dedup_non_empty, extract_crossing, is_all_zero, push_u64_le,
     split_darwin_dylibs,
 };
 use base::ItemId;
@@ -395,6 +395,8 @@ enum CanonTarget {
     Runtime(u64),
     Syscall(u32),
     ForeignAdapter(u64),
+    /// The code that jumps to the import which this adapter calls.
+    ImportJump(u64),
     Dispatch(u32),
 }
 
@@ -637,6 +639,8 @@ pub struct Arm64Incremental {
     foreign_adapter_ids: HashSet<u64>,
     /// The adapter that C calls for each `extern "C" fn`.
     entry_adapters: HashMap<u64, u64>,
+    /// The adapter that calls each import, by the function's id.
+    import_adapters: HashMap<u64, u64>,
     canon_types: CanonTypes,
     canon_callees: CanonCallees,
     canon_dispatches: CanonDispatches,
@@ -649,7 +653,7 @@ pub struct Arm64Incremental {
     adapter_cache: HashMap<(u64, u32), CachedCode>,
 }
 
-/// Stands in for the GOT slot in the cache key of an `extern "C" fn`'s adapter, which has none.
+/// Stands in for the GOT slot in the cache key of an adapter that has none.
 const NO_GOT_SLOT: u32 = u32::MAX;
 
 const ZERO_PAGE: [u8; 4096] = [0u8; 4096];
@@ -758,7 +762,8 @@ fn encode_runtime_buf(buf: &CodeBuf, function_ccid: u32) -> CachedCode {
     }
 }
 
-/// Convert a syscall or foreign adapter `CodeBuf` (which references only `KIND_RUNTIME`).
+/// Convert a syscall or foreign adapter `CodeBuf` (which references only `KIND_RUNTIME`), or an import's
+/// jump, which also has its own key.
 #[partial]
 fn encode_plain_stub(buf: &CodeBuf) -> CachedCode {
     let bytes = words_to_le_bytes(&buf.words);
@@ -768,7 +773,11 @@ fn encode_plain_stub(buf: &CodeBuf) -> CachedCode {
         if let Some(fix) = buf.fixups.get(i).copied() {
             fixups.push(CanonFixup {
                 byte_off: (fix.word_idx as u32).wrapping_mul(4),
-                target: CanonTarget::Runtime(fix.target.id),
+                target: if fix.target.kind == KIND_IMPORT_JUMP {
+                    CanonTarget::ImportJump(fix.target.id)
+                } else {
+                    CanonTarget::Runtime(fix.target.id)
+                },
                 kind: fix.kind,
             });
         }
@@ -1032,7 +1041,7 @@ fn translate_encoded_data(
 
 /// Calls that cross between Rattle and C go through an adapter, in either direction.
 fn has_adapter(crossing: &Crossing) -> bool {
-    matches!(crossing.role(), Role::Import | Role::ShimImport | Role::Entry)
+    calls_c(crossing) || matches!(crossing.role(), Role::Entry)
 }
 
 /// Compare two `crossing_pds` lists (ignoring order) for exact equality.
@@ -1159,6 +1168,7 @@ impl Arm64Incremental {
             foreign_adapters: HashMap::new(),
             foreign_adapter_ids: HashSet::new(),
             entry_adapters: HashMap::new(),
+            import_adapters: HashMap::new(),
             canon_types: CanonTypes::new(),
             canon_callees: CanonCallees::new(),
             canon_dispatches: CanonDispatches::new(),
@@ -1377,6 +1387,7 @@ impl Arm64Incremental {
         self.foreign_adapters.clear();
         self.foreign_adapter_ids.clear();
         self.entry_adapters.clear();
+        self.import_adapters.clear();
         self.clear_structural_caches();
 
         let mut idx: usize = 0;
@@ -1427,6 +1438,9 @@ impl Arm64Incremental {
                                     crossing_pds.push((adapter_bits, d.item().clone()));
                                     if matches!(crossing.role(), Role::Entry) {
                                         self.entry_adapters
+                                            .insert(crossing.function().to_bits(), adapter_bits);
+                                    } else if matches!(crossing.role(), Role::Import) {
+                                        self.import_adapters
                                             .insert(crossing.function().to_bits(), adapter_bits);
                                     }
                                     self.foreign_adapter_ids.insert(adapter_bits);
@@ -1483,6 +1497,7 @@ impl Arm64Incremental {
         self.foreign_adapters.clear();
         self.foreign_adapter_ids.clear();
         self.entry_adapters.clear();
+        self.import_adapters.clear();
         let mut i: usize = 0;
         while i < self.crates.len() {
             if let Some(snap) = self.crates.get(i) {
@@ -1495,6 +1510,9 @@ impl Arm64Incremental {
                                 if matches!(crossing.role(), Role::Entry) {
                                     self.entry_adapters
                                         .insert(crossing.function().to_bits(), adapter_bits);
+                                } else if matches!(crossing.role(), Role::Import) {
+                                    self.import_adapters
+                                        .insert(crossing.function().to_bits(), adapter_bits);
                                 }
                                 self.foreign_adapter_ids.insert(adapter_bits);
                                 self.foreign_adapters.insert(adapter_bits, crossing);
@@ -1505,6 +1523,14 @@ impl Arm64Incremental {
             }
             i = i.wrapping_add(1);
         }
+    }
+
+    /// What a pointer to a function that C can call points to: its own entry, or a jump to C's function.
+    fn code_for_c(&self, function: u64) -> Option<CanonTarget> {
+        if let Some(&adapter) = self.entry_adapters.get(&function) {
+            return Some(CanonTarget::ForeignAdapter(adapter));
+        }
+        Some(CanonTarget::ImportJump(*self.import_adapters.get(&function)?))
     }
 
     /// Incrementally compile and link all crates into a ready-to-run native ARM64 executable.
@@ -1881,9 +1907,8 @@ impl Arm64Incremental {
                             && let Some(r) = cached.data.relocs.get(0)
                             && let CanonTarget::Descriptor(ccid) = r.target
                             && let Some(callee) = self.canon_callees.items.get(ccid as usize)
-                            && let Some(&adapter) = self.entry_adapters.get(&callee.id.to_bits())
+                            && let Some(adapter) = self.code_for_c(callee.id.to_bits())
                         {
-                            let adapter = CanonTarget::ForeignAdapter(adapter);
                             work.enqueue(adapter);
                             entry_redirects.push((target, adapter));
                             continue;
@@ -2063,7 +2088,7 @@ impl Arm64Incremental {
                     }
                     code_items.push((target, CodeSource::CachedSyscall(csid)));
                 }
-                CanonTarget::ForeignAdapter(adapter_bits) => {
+                CanonTarget::ForeignAdapter(adapter_bits) | CanonTarget::ImportJump(adapter_bits) => {
                     let Some(crossing) = self.foreign_adapters.get(&adapter_bits) else {
                         return Err(String::from("arm64: internal missing foreign crossing"));
                     };
@@ -2090,6 +2115,16 @@ impl Arm64Incremental {
                         }
                         work.enqueue(CanonTarget::Function(ccid));
                         work.enqueue(CanonTarget::Runtime(RT_LIB_INIT));
+                        code_items.push((target, CodeSource::CachedAdapter(adapter_bits, NO_GOT_SLOT)));
+                        continue;
+                    }
+                    if matches!(crossing.role(), Role::CallOfPointer) {
+                        let cache_key = (adapter_bits, NO_GOT_SLOT);
+                        if !self.adapter_cache.contains_key(&cache_key) {
+                            let buf =
+                                runtime::emit_foreign_adapter(crossing, &mut types, None, is_linux)?;
+                            self.adapter_cache.insert(cache_key, encode_plain_stub(&buf));
+                        }
                         code_items.push((target, CodeSource::CachedAdapter(adapter_bits, NO_GOT_SLOT)));
                         continue;
                     }
@@ -2151,10 +2186,22 @@ impl Arm64Incremental {
                             slot
                         }
                     };
+                    if matches!(target, CanonTarget::ImportJump(_)) {
+                        let eidx = ephemeral_code.len();
+                        let own = ItemKey {
+                            kind: KIND_IMPORT_JUMP,
+                            id: adapter_bits,
+                            extra: 0,
+                        };
+                        let buf = runtime::emit_import_jump(own, got_slot, false);
+                        ephemeral_code.push(encode_plain_stub(&buf));
+                        code_items.push((target, CodeSource::Ephemeral(eidx)));
+                        continue;
+                    }
                     let cache_key = (adapter_bits, got_slot);
                     if !self.adapter_cache.contains_key(&cache_key) {
                         let buf =
-                            runtime::emit_foreign_adapter(crossing, &mut types, got_slot, is_linux)?;
+                            runtime::emit_foreign_adapter(crossing, &mut types, Some(got_slot), is_linux)?;
                         self.adapter_cache.insert(cache_key, encode_plain_stub(&buf));
                     }
                     code_items.push((target, CodeSource::CachedAdapter(adapter_bits, got_slot)));

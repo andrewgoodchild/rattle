@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Relocatable `EM_AARCH64` ELF64 (`ET_REL`) object file emitter and standard deterministic
 //! GNU `ar` (`!<arch>\n`) static archive writer for `aarch64-linux` (`--crate-type staticlib`).
@@ -43,6 +44,7 @@ const SYM_GLOBAL_FUNC: u8 = (STB_GLOBAL << 4) | STT_FUNC;
 pub const R_AARCH64_ABS64: u64 = 257;
 pub const R_AARCH64_ADR_PREL_PG_HI21: u64 = 275;
 pub const R_AARCH64_ADD_ABS_LO12_NC: u64 = 277;
+pub const R_AARCH64_JUMP26: u64 = 282;
 pub const R_AARCH64_CALL26: u64 = 283;
 
 /// Fixed section / local-section-symbol indices in emitted `ET_REL` objects.

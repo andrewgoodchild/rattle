@@ -3,6 +3,8 @@
 """Run ARM64 engine regressions through the installed Rattle driver, without a network."""
 from pathlib import Path
 import argparse
+import select
+import signal
 import subprocess as sp
 import tempfile
 
@@ -201,6 +203,84 @@ def check_cold_paths(compiler, folder, args):
     print(f'cold_paths {args[0]} OK', flush=True)
 
 
+C_POINTERS = TESTS / 'c_pointers'
+# Each program in tests/c_pointers/src: whether it calls abi.c, its exit status and what it prints.
+C_POINTER_PROGRAMS = {
+    'main': (True, 42, b''),
+    'own': (False, 0, b'42\n'),
+    'qsort': (False, 0, b'1 2 3 4\n'),
+    'dlsym': (False, 0, b'7\n'),
+    'imports': (False, 0, b'4 4 4 4\n97 98 99\n'),
+    'panic': (False, -signal.SIGTRAP, b''),
+}
+
+
+def c_pointer_command(compiler, binary, args, dylib, source):
+    lib = TESTS.parents[2] / 'library'
+    crates = {'core': '', 'os': ',core', 'global': ',core', 'access': ',core,os',
+              'alloc': ',core,global', 'heap': ',core,os,access,alloc',
+              'std': ',core,os,access,heap,global,alloc'}
+    return [compiler, 'build', '--unproved', '--target', 'arm64-macos', *args,
+            *(['--image', dylib] if dylib else []),
+            '--crate-name', 'app', '--output', binary, '--library-crates', ','.join(crates),
+            *(f'{name}={lib}/{name}/src/lib.rt{uses}' for name, uses in crates.items()),
+            f'app={source},core,os,std']
+
+
+def build_c_half(folder):
+    dylib = folder / 'libabi.dylib'
+    sp.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-dynamiclib', '-o', dylib,
+            C_POINTERS / 'abi.c'], check=True, timeout=90)
+    return dylib
+
+
+def check_c_pointers(compiler, folder, args):
+    """`extern "C" fn` pointers between our code and a C compiler's, with the real library."""
+    dylib, binary = build_c_half(folder), folder / 'c_pointers'
+    for name, (uses_c, status, stdout) in C_POINTER_PROGRAMS.items():
+        sp.run(c_pointer_command(compiler, binary, args, dylib if uses_c else None, C_POINTERS / f'src/{name}.rt'),
+               cwd=folder, check=True, timeout=180)
+        run = sp.run([binary], cwd=folder, capture_output=True, timeout=60)
+        if (run.returncode, run.stdout) != (status, stdout):
+            raise SystemExit(f'c_pointers {name} {args}: exit={run.returncode}, {run.stdout!r}, {run.stderr!r}')
+    print(f'c_pointers {args[0]} OK', flush=True)
+
+
+def check_c_pointers_again(compiler, folder):
+    """The same in a session that links again after each edit. Some change only what a pointer points to."""
+    source, binary = folder / 'edited.rt', folder / 'edited'
+    texts = {name: (C_POINTERS / f'src/{name}.rt').read_text() for name in C_POINTER_PROGRAMS}
+    expected = {name: (status, stdout) for name, (_, status, stdout) in C_POINTER_PROGRAMS.items()}
+    down = texts['qsort'].replace('*a - *b', '*b - *a')
+    plain = 'use std::println;\n\nfn main() { println!("plain"); }\n'
+    rounds = [(plain, (0, b'plain\n')), (texts['qsort'], expected['qsort']), (down, (0, b'4 3 2 1\n')),
+              (texts['imports'], expected['imports']), (texts['own'], expected['own']), (plain, (0, b'plain\n')),
+              (texts['dlsym'], expected['dlsym']), (texts['imports'], expected['imports'])]
+    source.write_text(rounds[0][0])
+    with sp.Popen(c_pointer_command(compiler, binary, ['--incremental'], None, source),
+                  stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as session:
+        try:
+            for index, (text, wanted) in enumerate(rounds):
+                if index > 0:
+                    source.write_text(text)
+                    session.stdin.write(b'\n')
+                    session.stdin.flush()
+                if not select.select([session.stdout], [], [], 180)[0]:
+                    raise SystemExit(f'c_pointers --incremental: round {index} takes too long')
+                status = session.stdout.readline()
+                if status != b'ok\n':
+                    raise SystemExit(f'c_pointers --incremental: round {index} gave {status!r}')
+                run = sp.run([binary], capture_output=True, timeout=60)
+                if (run.returncode, run.stdout) != wanted:
+                    raise SystemExit(f'c_pointers --incremental: round {index}: exit={run.returncode}, '
+                                     f'{run.stdout!r}, {run.stderr!r}')
+        finally:
+            session.stdin.close()
+            if session.poll() is None:
+                session.terminate()
+    print('c_pointers --incremental OK', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('compiler', type=Path)
@@ -219,6 +299,8 @@ def main():
             check_trait_objects(compiler, Path(temp), args)
             check_target_cfg(compiler, Path(temp), args)
             check_cold_paths(compiler, Path(temp), args)
+            check_c_pointers(compiler, Path(temp), args)
+        check_c_pointers_again(compiler, Path(temp))
 
 
 if __name__ == '__main__':

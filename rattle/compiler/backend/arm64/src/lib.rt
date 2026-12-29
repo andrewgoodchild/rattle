@@ -74,7 +74,8 @@ use crate::darwin::{DylibImport, LIBSYSTEM_IMPORTS};
 use crate::data::{EncodedData, Interner};
 use crate::linux_ar::{
     ElfRela, FIRST_GLOBAL_SYM, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC,
-    R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, SEC_BSS, SEC_DATA, SEC_RODATA, SEC_TEXT,
+    R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_JUMP26, SEC_BSS, SEC_DATA,
+    SEC_RODATA, SEC_TEXT,
 };
 use crate::linux_elf::ExportedSymbol;
 use crate::linux_runtime::linux_base_imports;
@@ -413,6 +414,11 @@ fn finish_all(items: &mut Vec<(ItemKey, CodeBuf)>, threads: usize) {
     });
 }
 
+/// Whether a function's calls go to C, through an adapter.
+fn calls_c(crossing: &Crossing) -> bool {
+    matches!(crossing.role(), Role::Import | Role::ShimImport | Role::CallOfPointer)
+}
+
 /// Leads each dispatch to the witnesses that were found since the last time. Says whether there were
 /// any, in which case the code for them comes next.
 #[partial]
@@ -524,7 +530,7 @@ fn emit_program(
             decl_names.insert(d.id().to_bits(), d.name());
             if let Declaration::Static(st) = &decl {
                 if let Some(crossing) = extract_crossing(d.id(), st) {
-                    if matches!(crossing.role(), Role::Import | Role::ShimImport) {
+                    if calls_c(&crossing) {
                         let adapter = foreign::adapter_name(crossing.name().as_str());
                         let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
                         if foreign_adapter_ids.insert(adapter_bits) {
@@ -564,7 +570,7 @@ fn emit_program(
                 Declaration::Static(st) => {
                     statics.insert(d.id().to_bits(), d.item());
                     if let Some(crossing) = extract_crossing(d.id(), st) {
-                        if matches!(crossing.role(), Role::Import | Role::ShimImport) {
+                        if calls_c(&crossing) {
                             let adapter = foreign::adapter_name(crossing.name().as_str());
                             let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
                             if foreign_adapter_ids.insert(adapter_bits) {
@@ -597,7 +603,9 @@ fn emit_program(
     }
 
     let mut foreign_adapters: HashMap<u64, &Crossing> = HashMap::new();
+    // What a pointer to each function that C can call points to: its own entry, or a jump to C's function.
     let mut entry_adapter_by_fn: HashMap<u64, ItemId> = HashMap::new();
+    let mut import_by_fn: HashMap<u64, ItemId> = HashMap::new();
     let mut ci: usize = 0;
     while ci < owned_crossings.len() {
         if let Some((bits, crossing)) = owned_crossings.get(ci) {
@@ -605,6 +613,12 @@ fn emit_program(
             if matches!(crossing.role(), Role::Entry) {
                 let adapter = foreign::adapter_name(crossing.name().as_str());
                 entry_adapter_by_fn.insert(
+                    crossing.function().to_bits(),
+                    object::foreign_id(adapter.as_str()),
+                );
+            } else if matches!(crossing.role(), Role::Import) {
+                let adapter = foreign::adapter_name(crossing.name().as_str());
+                import_by_fn.insert(
                     crossing.function().to_bits(),
                     object::foreign_id(adapter.as_str()),
                 );
@@ -629,11 +643,15 @@ fn emit_program(
     ci = 0;
     while ci < extra_crossings.len() {
         if let Some(&crossing) = extra_crossings.get(ci) {
-            if matches!(crossing.role(), Role::Import | Role::ShimImport) {
+            if calls_c(crossing) {
                 let adapter = foreign::adapter_name(crossing.name().as_str());
-                let adapter_bits = object::foreign_id(adapter.as_str()).to_bits();
+                let adapter_id = object::foreign_id(adapter.as_str());
+                let adapter_bits = adapter_id.to_bits();
                 foreign_adapter_ids.insert(adapter_bits);
                 foreign_adapters.insert(adapter_bits, crossing);
+                if matches!(crossing.role(), Role::Import) {
+                    import_by_fn.insert(crossing.function().to_bits(), adapter_id);
+                }
             } else if matches!(crossing.role(), Role::Entry) {
                 let adapter = foreign::adapter_name(crossing.name().as_str());
                 let adapter_id = object::foreign_id(adapter.as_str());
@@ -937,7 +955,8 @@ fn emit_program(
             if let Declaration::Static(st) = decl {
                 let enc = data::encode_static(&mut types, &st, &mut interner)?;
                 // Redirect `ExternFn` promoted constants (single descriptor relocation to a
-                // `Role::Entry` `extern "C" fn`) to the AAPCS64 C->Rattle trampoline in `.text`.
+                // `Role::Entry` `extern "C" fn`) to the AAPCS64 C->Rattle trampoline in `.text`,
+                // and those for one of C's own functions to a jump there.
                 let mut redirected = false;
                 if enc.relocs.len() == 1 {
                     if let Some(rel) = enc.relocs.get(0) {
@@ -955,6 +974,12 @@ fn emit_program(
                                             extra: 0,
                                         },
                                     ));
+                                    redirected = true;
+                                } else if let Some(&adapter_id) =
+                                    import_by_fn.get(&callee.id.to_bits())
+                                {
+                                    c_fn_static_redirects
+                                        .push((key, interner.intern_import_jump(adapter_id)));
                                     redirected = true;
                                 }
                             }
@@ -1077,7 +1102,7 @@ fn emit_program(
                 runtime::emit_syscall(name.as_str())
             };
             code_items.push((key, buf));
-        } else if key.kind == KIND_FOREIGN_ADAPTER {
+        } else if key.kind == KIND_FOREIGN_ADAPTER || key.kind == KIND_IMPORT_JUMP {
             let Some(&adapter_id) = interner.foreign_adapters.get(key.id as usize) else {
                 return Err(String::from("arm64: internal missing foreign adapter"));
             };
@@ -1106,6 +1131,17 @@ fn emit_program(
                     relocatable,
                 )?;
                 enqueue_runtime_from_fixups(&mut interner, &buf);
+                code_items.push((key, buf));
+                continue;
+            }
+            if matches!(crossing.role(), Role::CallOfPointer) {
+                let buf = runtime::emit_foreign_adapter_with_reloc(
+                    crossing,
+                    &mut types,
+                    None,
+                    is_linux,
+                    relocatable,
+                )?;
                 code_items.push((key, buf));
                 continue;
             }
@@ -1173,13 +1209,17 @@ fn emit_program(
                     slot
                 }
             };
-            let buf = runtime::emit_foreign_adapter_with_reloc(
-                crossing,
-                &mut types,
-                got_slot,
-                is_linux,
-                relocatable,
-            )?;
+            let buf = if key.kind == KIND_IMPORT_JUMP {
+                runtime::emit_import_jump(key, got_slot, relocatable)
+            } else {
+                runtime::emit_foreign_adapter_with_reloc(
+                    crossing,
+                    &mut types,
+                    Some(got_slot),
+                    is_linux,
+                    relocatable,
+                )?
+            };
             code_items.push((key, buf));
         }
     }
@@ -1469,10 +1509,12 @@ fn emit_program(
                                 let sym_idx = FIRST_GLOBAL_SYM
                                     .wrapping_add(exports.len() as u32)
                                     .wrapping_add(fix.target.id as u32);
+                                let is_call =
+                                    buf.words.get(fix.word_idx).copied() != Some(b_rel(0));
                                 text_relas.push(ElfRela {
                                     offset: fix_off,
                                     sym_idx,
-                                    reloc_type: R_AARCH64_CALL26,
+                                    reloc_type: if is_call { R_AARCH64_CALL26 } else { R_AARCH64_JUMP26 },
                                     addend: 0,
                                 });
                             }

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Statics, descriptors, vtables (dyn tables), thread locals, interning, and pointer relocations.
 
@@ -205,6 +206,27 @@ impl Interner {
             extra: 0,
         });
         fid
+    }
+
+    /// The code that jumps to the import which this adapter calls.
+    pub fn intern_import_jump(&mut self, adapter_id: ItemId) -> ItemKey {
+        let bits = adapter_id.to_bits();
+        let fid = match self.foreign_map.get(&bits) {
+            Some(&fid) => fid,
+            None => {
+                let fid = self.foreign_adapters.len() as u64;
+                self.foreign_adapters.push(adapter_id);
+                self.foreign_map.insert(bits, fid);
+                fid
+            }
+        };
+        let key = ItemKey {
+            kind: KIND_IMPORT_JUMP,
+            id: fid,
+            extra: 0,
+        };
+        self.enqueue(key);
+        key
     }
 
     pub fn note_static(&mut self, id: ItemId) -> ItemKey {

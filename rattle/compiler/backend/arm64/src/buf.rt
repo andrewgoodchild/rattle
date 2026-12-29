@@ -31,6 +31,9 @@ pub const KIND_IMPORT_SYM: u8 = 10;
 /// Code that goes to one of several functions, by the table in `X14`. See `dispatch.rt`.
 pub const KIND_DISPATCH: u8 = 11;
 
+/// Code that jumps to an import, which is what a pointer to one of C's own functions points to.
+pub const KIND_IMPORT_JUMP: u8 = 12;
+
 /// Built-in runtime routine IDs (used with `KIND_RUNTIME`).
 pub const RT_START: u64 = 1;
 pub const RT_PANIC: u64 = 2;
@@ -64,7 +67,7 @@ pub enum FixupKind {
     U32Offset { rd: u32, addend: u64 },
     /// Relocatable ELF `ADRP rd, sym; ADD rd, rd, :lo12:sym` pair at `word_idx`..`word_idx+2`.
     AdrpAdd { rd: u32, addend: u64 },
-    /// Relocatable ELF `BL ext_sym` (`R_AARCH64_CALL26`) at `word_idx`.
+    /// Relocatable ELF `BL ext_sym` (`R_AARCH64_CALL26`) or `B ext_sym` (`R_AARCH64_JUMP26`) at `word_idx`.
     CallExt,
 }
 
@@ -363,18 +366,7 @@ impl CodeBuf {
     /// Preserves X0..X7 and all callee-saved registers; uses X16 as scratch.
     pub fn call_import(&mut self, slot: u32) {
         if self.relocatable {
-            let word_idx = self.words.len();
-            self.emit(bl_rel(0));
-            self.fixups.push(Fixup {
-                word_idx,
-                target: ItemKey {
-                    kind: KIND_IMPORT_SYM,
-                    id: slot as u64,
-                    extra: 0,
-                },
-                kind: FixupKind::CallExt,
-                reads: ANY_ARGUMENTS,
-            });
+            self.branch_to_symbol(slot, true);
             return;
         }
         let imports_key = ItemKey {
@@ -386,6 +378,26 @@ impl CodeBuf {
         self.emit(add_reg(X16, BASE_REG, X16));
         self.emit(ldr_uoff(Width::B64, X16, X16, 0));
         self.emit(blr(X16));
+    }
+
+    /// Jump to an import in relocatable ELF mode. It returns to this code's caller.
+    pub fn jump_import(&mut self, slot: u32) {
+        self.branch_to_symbol(slot, false);
+    }
+
+    fn branch_to_symbol(&mut self, slot: u32, link: bool) {
+        let word_idx = self.words.len();
+        self.emit(if link { bl_rel(0) } else { b_rel(0) });
+        self.fixups.push(Fixup {
+            word_idx,
+            target: ItemKey {
+                kind: KIND_IMPORT_SYM,
+                id: slot as u64,
+                extra: 0,
+            },
+            kind: FixupKind::CallExt,
+            reads: ANY_ARGUMENTS,
+        });
     }
 
     /// `rd = rn + n` (safe when `rd` or `rn` is SP; uses X15 as scratch if `n >= 4096`).

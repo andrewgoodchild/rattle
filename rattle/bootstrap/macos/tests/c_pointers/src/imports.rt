@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pointers to C's own functions: from a local, a static and a struct, called by us and given to C.
+
+use std::println;
+
+type Length = extern "C" fn(*const u8) -> usize;
+type Compare = extern "C" fn(*const u8, *const u8) -> i32;
+
+unsafe extern "C" {
+    safe fn strlen(it: *const u8) -> usize;
+    safe fn strcmp(a: *const u8, b: *const u8) -> i32;
+    fn qsort(all: *mut [u8; 4], count: usize, size: usize, by: Compare);
+}
+
+static KEPT: Length = strlen;
+
+#[derive(Clone, Copy)]
+struct Both {
+    length: Length,
+    compare: Option<Compare>,
+}
+
+fn main() {
+    let local: Length = strlen;
+    let both = Both { length: strlen, compare: Some(strcmp) };
+    let word = b"four\0".as_ptr();
+    println!("{} {} {} {}", strlen(word), local(word), KEPT(word), (both.length)(word));
+    let mut all = [*b"ccc\0", *b"aaa\0", *b"bbb\0"];
+    unsafe { qsort(all.as_mut_ptr(), 3, 4, both.compare.unwrap()) };
+    println!("{} {} {}", all[0][0], all[1][0], all[2][0]);
+}

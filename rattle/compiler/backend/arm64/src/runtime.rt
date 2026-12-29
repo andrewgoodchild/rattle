@@ -10,7 +10,7 @@ use crate::buf::*;
 use crate::darwin::*;
 use foreign::Crossing;
 use layout::{Concrete, Types, View};
-use mir::{Format, IntTy, Ty};
+use mir::{Declaration, Format, IntTy, Ty};
 
 pub fn rt_key(id: u64) -> ItemKey {
     ItemKey {
@@ -2156,6 +2156,53 @@ fn emit_load_word_src(b: &mut CodeBuf, src: WordSrc, dst: u32) {
     }
 }
 
+/// Whether C has the type as a number or a pointer, and not as a struct. An enum without fields is one.
+fn is_c_scalar(types: &mut Types<'_>, c: Concrete, size: u64) -> bool {
+    match types.view(c) {
+        View::Scalar(_) => true,
+        View::Instance(_) => match types.try_shape(c) {
+            Some(shape) => size > 0 && shape.tag().size() == size,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// The integer that C has the type as, if it is one, or an enum without fields that says which.
+fn c_int(types: &mut Types<'_>, c: Concrete, size: u64) -> Option<IntTy> {
+    if !is_c_scalar(types, c, size) {
+        return None;
+    }
+    match types.view(c) {
+        View::Scalar(Ty::Int(int)) => Some(int),
+        View::Instance(id) => match types.declaration(id) {
+            Some(Declaration::Type(definition)) => definition.repr.tag,
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Jumps to an import, for the item `own`. A pointer to one of C's own functions points to this. C can
+/// call it too, so it finds the image by its own address, and not by `BASE_REG`.
+pub fn emit_import_jump(own: ItemKey, got_slot: u32, relocatable: bool) -> CodeBuf {
+    let mut b = CodeBuf::new();
+    b.relocatable = relocatable;
+    if relocatable {
+        b.jump_import(got_slot);
+        return b;
+    }
+    // Word 0 is at the item's offset.
+    b.emit(adr(X16, 0));
+    b.load_item_offset(X17, own, 0);
+    b.emit(sub_reg(X16, X16, X17));
+    b.load_item_offset(X17, rt_key(MARKER_IMPORTS_START), (got_slot as u64).wrapping_mul(8));
+    b.emit(add_reg(X16, X16, X17));
+    b.emit(ldr_uoff(Width::B64, X16, X16, 0));
+    b.emit(br(X16));
+    b
+}
+
 /// Emit an ARM64 AAPCS64 adapter bridging Rattle's internal ABI to an `extern "C"` / `extern "Rust"`
 /// foreign function in a dynamically linked library (`libSystem`/`libantt_facade.dylib` on macOS,
 /// `libc.so.6`/`libantt_facade.so`/custom `.so` on ARM64 Linux).
@@ -2164,11 +2211,13 @@ fn emit_load_word_src(b: &mut CodeBuf, src: WordSrc, dst: u32) {
 /// `f32`/`f64` in `S0..S7`/`D0..D7`, HFAs (1..=4 floats), `u128`/`i128`, `#[repr(C)]` composites
 /// (`<=16 B` in registers and `>16 B` via caller-copy pointer / `X8` indirect return), and exact
 /// stack argument alignment (`8`-byte stride on Linux AAPCS64 vs natural packing on Darwin).
+///
+/// Without a `got_slot`, it calls the function that its first argument points to, and gives C the others.
 #[partial]
 pub fn emit_foreign_adapter(
     crossing: &Crossing,
     types: &mut Types<'_>,
-    got_slot: u32,
+    got_slot: Option<u32>,
     is_linux: bool,
 ) -> Result<CodeBuf, String> {
     emit_foreign_adapter_with_reloc(crossing, types, got_slot, is_linux, false)
@@ -2178,7 +2227,7 @@ pub fn emit_foreign_adapter(
 pub fn emit_foreign_adapter_with_reloc(
     crossing: &Crossing,
     types: &mut Types<'_>,
-    got_slot: u32,
+    got_slot: Option<u32>,
     is_linux: bool,
     relocatable: bool,
 ) -> Result<CodeBuf, String> {
@@ -2201,9 +2250,17 @@ pub fn emit_foreign_adapter_with_reloc(
 
     let mut r_idx: usize = 0;
     for pty in header.parameters.clone() {
-        let concrete = env
-            .resolve(pty)
-            .map_err(|_| String::from("arm64: foreign adapter param resolve failed"))?;
+        if r_idx == 0 && got_slot.is_none() {
+            r_idx = 1;
+            continue;
+        }
+        // Only a slice's elements can depend on a generic argument, and they don't matter.
+        let concrete = if crossing.is_slice(r_idx) {
+            Concrete::scalar(Ty::Unit)
+        } else {
+            env.resolve(pty)
+                .map_err(|_| String::from("arm64: foreign adapter param resolve failed"))?
+        };
         let layout = types
             .layout(concrete)
             .map_err(|_| String::from("arm64: foreign adapter param layout failed"))?;
@@ -2310,10 +2367,7 @@ pub fn emit_foreign_adapter_with_reloc(
                 nsaa = nsaa.wrapping_add(slot);
             }
         } else if sz <= 8 {
-            let is_short_signed = matches!(
-                types.view(concrete),
-                View::Scalar(Ty::Int(IntTy::I8 | IntTy::I16))
-            );
+            let is_short_signed = matches!(c_int(types, concrete, sz), Some(IntTy::I8 | IntTy::I16));
             let src = if param_is_word && is_short_signed {
                 WordSrc::RattleSignedWord {
                     r_idx,
@@ -2337,7 +2391,7 @@ pub fn emit_foreign_adapter_with_reloc(
             } else {
                 // On Linux AAPCS64 all stack args occupy 8-byte slots; on Darwin only
                 // fundamental scalars pack to natural alignment/size while composites use 8-byte slots.
-                let is_scalar = matches!(types.view(concrete), View::Scalar(_));
+                let is_scalar = is_c_scalar(types, concrete, sz);
                 let align = if is_linux || !is_scalar { 8 } else { nat_align.min(8) };
                 let slot = if is_linux || !is_scalar { 8 } else { sz };
                 nsaa = align_up_u64(nsaa, align);
@@ -2506,8 +2560,14 @@ pub fn emit_foreign_adapter_with_reloc(
         b.load_at(Width::B64, RES_REG, FP, -8);
     }
 
-    // 3. Call foreign GOT slot
-    b.call_import(got_slot);
+    // 3. Call foreign GOT slot, or what the first argument points to
+    match got_slot {
+        Some(slot) => b.call_import(slot),
+        None => {
+            b.load_at(Width::B64, X16, FP, rattle_param_fp_off(0));
+            b.emit(blr(X16));
+        }
+    }
 
     // 4. Write C return value into Rattle's return location
     if ret_sz > 0 {
@@ -2759,9 +2819,13 @@ pub fn emit_export_trampoline(
 
     let mut r_idx: usize = 0;
     for pty in header.parameters.clone() {
-        let concrete = env
-            .resolve(pty)
-            .map_err(|_| String::from("arm64: export trampoline param resolve failed"))?;
+        // Only a slice's elements can depend on a generic argument, and they don't matter.
+        let concrete = if crossing.is_slice(r_idx) {
+            Concrete::scalar(Ty::Unit)
+        } else {
+            env.resolve(pty)
+                .map_err(|_| String::from("arm64: export trampoline param resolve failed"))?
+        };
         let layout = types
             .layout(concrete)
             .map_err(|_| String::from("arm64: export trampoline param layout failed"))?;
@@ -2877,7 +2941,7 @@ pub fn emit_export_trampoline(
                 ngrn = ngrn.wrapping_add(1);
                 s
             } else {
-                let is_scalar = matches!(types.view(concrete), View::Scalar(_));
+                let is_scalar = is_c_scalar(types, concrete, sz);
                 let align = if is_linux || !is_scalar { 8 } else { nat_align.min(8) };
                 let slot = if is_linux || !is_scalar { 8 } else { sz };
                 nsaa = align_up_u64(nsaa, align);
@@ -3116,24 +3180,16 @@ pub fn emit_export_trampoline(
             }
         } else if ret_sz <= 8 {
             if ret_is_word {
-                match types.view(ret_concrete) {
-                    View::Scalar(Ty::Bool | Ty::Int(IntTy::U8)) => {
+                let is_bool = matches!(types.view(ret_concrete), View::Scalar(Ty::Bool));
+                match c_int(types, ret_concrete, ret_sz) {
+                    _ if is_bool => {
                         b.emit(uxt(Width::B8, X0, X0));
                     }
-                    View::Scalar(Ty::Int(IntTy::U16)) => {
-                        b.emit(uxt(Width::B16, X0, X0));
+                    Some(IntTy::U8 | IntTy::U16 | IntTy::U32) => {
+                        b.emit(uxt(Width::from_bytes(ret_sz), X0, X0));
                     }
-                    View::Scalar(Ty::Int(IntTy::U32)) => {
-                        b.emit(uxt(Width::B32, X0, X0));
-                    }
-                    View::Scalar(Ty::Int(IntTy::I8)) => {
-                        b.emit(sxt(Width::B8, X0, X0));
-                    }
-                    View::Scalar(Ty::Int(IntTy::I16)) => {
-                        b.emit(sxt(Width::B16, X0, X0));
-                    }
-                    View::Scalar(Ty::Int(IntTy::I32)) => {
-                        b.emit(sxt(Width::B32, X0, X0));
+                    Some(IntTy::I8 | IntTy::I16 | IntTy::I32) => {
+                        b.emit(sxt(Width::from_bytes(ret_sz), X0, X0));
                     }
                     _ => {}
                 }
