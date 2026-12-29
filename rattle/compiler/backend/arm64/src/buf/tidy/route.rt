@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shortens the ways through a function.
+//!
+//! A `match` on what another `match` has just made sets a register to a number, goes to where the two ways meet, and tests
+//! it there. Here each way goes straight to where that test would send it. Jumps to jumps are shortened, and a loop with
+//! its test at the top gets a copy of it at the bottom, so that each round has one jump less.
+use super::super::{BranchKind, BranchPatch};
+use super::{Code, FLAGS, Facts, Ins, NONE, NO_GPR, Stretch, computed, effect_of, ends, inverted, usage};
+use crate::arm64::*;
+
+/// How many instructions a test may have before its branch.
+const SHORT: usize = 5;
+
+/// What a comparison of these two says.
+fn holds(code: u32, a: u64, b: u64) -> Option<bool> {
+    let (x, y) = (a as i64, b as i64);
+    match code {
+        0 => Some(a == b),
+        1 => Some(a != b),
+        2 => Some(a >= b),
+        3 => Some(a < b),
+        8 => Some(a > b),
+        9 => Some(a <= b),
+        10 => Some(x >= y),
+        11 => Some(x < y),
+        12 => Some(x > y),
+        13 => Some(x <= y),
+        _ => None,
+    }
+}
+
+/// Where a way leads that need not come to a test: past so many instructions of the stretch with the test, or where its
+/// branch goes.
+#[derive(Clone, Copy)]
+enum Way {
+    Past(usize, usize),
+    Taken(usize),
+}
+
+impl<'a> Code<'a> {
+    /// The place of a stretch's first branch, if little comes before it, and only what can be done twice.
+    fn test_of(&self, i: usize) -> Option<usize> {
+        let code = &self.stretches.get(i)?.code;
+        for (k, it) in code.iter().enumerate().take(SHORT) {
+            if let Some(patch) = self.patches.get(it.patch) {
+                return match patch.kind {
+                    BranchKind::B | BranchKind::Adr(_) => None,
+                    _ => Some(k),
+                };
+            }
+            let what = effect_of(it, self.fixups, self.patches);
+            if it.is_fixed || it.far != 0 || !what.is_known || usage(it.word) & NO_GPR != 0 { return None; }
+            if !what.is_pure && what.sets != FLAGS { return None; }
+        }
+        None
+    }
+
+    /// The stretch that comes next in every case.
+    fn after(&self, i: usize) -> usize {
+        match self.stretches.get(i) {
+            Some(it) if it.falls => i.wrapping_add(1),
+            Some(it) => match it.code.last().and_then(|it| self.patches.get(it.patch)) {
+                Some(BranchPatch { kind: BranchKind::B, label, .. }) => self.heads.get(*label).copied().unwrap_or(NONE),
+                _ => NONE,
+            },
+            None => NONE,
+        }
+    }
+
+    /// Where the test of stretch `to` would send what comes from stretch `from`, and what is done on the way.
+    #[partial]
+    fn known_way(&self, from: usize, to: usize, test: usize) -> Option<(Way, Vec<Ins>)> {
+        let mut facts = Facts::new();
+        for it in &self.stretches.get(from)?.code {
+            if it.patch != NONE { continue; }
+            self.learn(&mut facts, it);
+        }
+        let mut own = Vec::new();
+        let mut flags: Option<(u64, u64)> = None;
+        let code = &self.stretches.get(to)?.code;
+        for it in code.iter().take(test) {
+            let w = it.word;
+            if effect_of(it, self.fixups, self.patches).sets == FLAGS {
+                let (left, right) = ((w >> 5) & 31, (w >> 16) & 31);
+                flags = if w & 0xffc0_001f == cmp_imm(0, 0) && left != 31 {
+                    facts.value(left).map(|it| (it, ((w >> 10) & 4095) as u64))
+                } else if w & 0xffc0_001f == cmn_imm(0, 0) && left != 31 {
+                    facts.value(left).map(|it| (it, 0u64.wrapping_sub(((w >> 10) & 4095) as u64)))
+                } else if w & 0xffe0_fc1f == cmp_reg(0, 0) {
+                    match (facts.value(left), facts.value(right)) {
+                        (Some(a), Some(b)) => Some((a, b)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                continue;
+            }
+            self.learn(&mut facts, it);
+            own.push(*it);
+        }
+        let patch = self.patches.get(code.get(test)?.patch)?;
+        let is_taken = match patch.kind {
+            BranchKind::Cond(c) => { let (a, b) = flags?; holds(c.code(), a, b)? }
+            BranchKind::Flags(c) => { let (a, b) = flags?; holds(c, a, b)? }
+            BranchKind::Cbz(rt) => facts.value(rt)? == 0,
+            BranchKind::Cbnz(rt) => facts.value(rt)? != 0,
+            BranchKind::Test(nonzero) => (facts.value(X0)? != 0) == nonzero,
+            _ => return None,
+        };
+        Some((if is_taken { Way::Taken(patch.label) } else { Way::Past(to, test.wrapping_add(1)) }, own))
+    }
+
+    #[partial]
+    fn learn(&self, facts: &mut Facts, it: &Ins) {
+        let what = effect_of(it, self.fixups, self.patches);
+        let value = if it.is_fixed || !what.is_known || usage(it.word) & NO_GPR != 0 { None } else { computed(it.word, facts) };
+        // (a call keeps some, but they are seldom known numbers)
+        facts.forget(if what.is_known { what.sets } else { u32::MAX });
+        if let (Some(value), Some(slot)) = (value, facts.regs.get_mut((it.word & 31) as usize)) {
+            if it.word & 31 != 31 { slot.value = Some(value); }
+        }
+    }
+
+    /// Whether the flags are of no use to what comes next, by the branch of a test and past it.
+    fn is_done(&self, to: usize, test: usize) -> bool {
+        let Some(stretch) = self.stretches.get(to) else { return false; };
+        let Some(branch) = stretch.code.get(test) else { return false; };
+        let mut live = self.live_behind(to);
+        for k in (test.wrapping_add(1)..stretch.code.len()).rev() { live = self.before(&stretch.code, k, live); }
+        (live | self.live_at(self.target(branch))) & FLAGS == 0
+    }
+
+    fn jump(&mut self, label: usize) -> Ins {
+        self.patches.push(BranchPatch { word_idx: 0, label, kind: BranchKind::B });
+        Ins { word: NOP, patch: self.patches.len().wrapping_sub(1), fixup: NONE, is_fixed: false, pc: NONE, far: 0 }
+    }
+
+    /// It needs to know what is live, and leaves that out of date.
+    #[partial]
+    pub(super) fn route(&mut self) {
+        let count = self.stretches.len();
+        let tests: Vec<Option<usize>> = (0..count).map(|i| self.test_of(i).filter(|test| self.is_done(i, *test))).collect();
+        let mut plans: Vec<(usize, Way, Vec<Ins>, bool)> = Vec::new();
+        // Where a stretch with a test has to be cut, so that others can go past that.
+        let mut cuts = vec![0usize; count];
+        for i in 0..count {
+            let to = self.after(i);
+            let Some(Some(test)) = tests.get(to).copied() else { continue; };
+            if self.stretches.get(i).map(|it| it.is_cold).unwrap_or(true) { continue; }
+            let plan = match self.known_way(i, to, test) {
+                Some((way, own)) => (i, way, own, false),
+                // The end of a loop that starts with a test.
+                None if to <= i && !self.stretches.get(i).map(|it| it.falls).unwrap_or(true) => {
+                    let Some(own) = self.stretches.get(to).and_then(|it| it.code.get(0..test.wrapping_add(1))) else { continue; };
+                    (i, Way::Past(to, test.wrapping_add(1)), own.to_vec(), true)
+                }
+                None => continue,
+            };
+            if let Way::Past(to, at) = plan.1 {
+                if let Some(slot) = cuts.get_mut(to) { *slot = at; }
+            }
+            plans.push(plan);
+        }
+        if plans.is_empty() { return; }
+        self.changed = true;
+
+        let old = std::mem::take(&mut self.stretches);
+        // Where each stretch is now, and where the rest of those that were cut is.
+        let mut places = Vec::with_capacity(count);
+        let mut rests = Vec::with_capacity(count);
+        for (i, mut stretch) in old.into_iter().enumerate() {
+            places.push(self.stretches.len());
+            let at = cuts.get(i).copied().unwrap_or(0);
+            if at != 0 {
+                let rest = stretch.code.get(at..).map(|it| it.to_vec()).unwrap_or(Vec::new());
+                stretch.code.truncate(at);
+                let falls = stretch.falls;
+                self.stretches.push(Stretch { falls: true, ..stretch });
+                rests.push(self.stretches.len());
+                self.stretches.push(Stretch { code: rest, falls, live: 0, bits: [64; 32], is_cold: false });
+            } else {
+                rests.push(NONE);
+                self.stretches.push(stretch);
+            }
+        }
+        for it in self.heads.iter_mut() { *it = places.get(*it).copied().unwrap_or(NONE); }
+        for (from, way, own, is_loop) in plans {
+            let label = match way {
+                Way::Taken(label) => label,
+                Way::Past(to, _) => {
+                    self.heads.push(rests.get(to).copied().unwrap_or(NONE));
+                    self.heads.len().wrapping_sub(1)
+                }
+            };
+            // If it was cut too, its end is in the other part.
+            let rest = rests.get(from).copied().unwrap_or(NONE);
+            let at = if rest != NONE { rest } else { places.get(from).copied().unwrap_or(NONE) };
+            let mut added = own;
+            if is_loop {
+                let Some(last) = added.pop() else { continue; };
+                let Some(patch) = self.patches.get(last.patch).copied() else { continue; };
+                let Some(kind) = inverted(patch.kind) else { continue; };
+                self.patches.push(BranchPatch { word_idx: 0, label, kind });
+                added.push(Ins { patch: self.patches.len().wrapping_sub(1), ..last });
+                added.push(self.jump(patch.label));
+            } else {
+                added.push(self.jump(label));
+            }
+            if let Some(it) = self.stretches.get_mut(at) {
+                if !it.falls { let _ = it.code.pop(); }
+                it.falls = false;
+                it.code.append(&mut added);
+            }
+        }
+        self.straighten();
+    }
+
+    /// Goes past jumps to jumps, and drops what nothing leads to and jumps to what comes next.
+    #[partial]
+    pub(super) fn straighten(&mut self) {
+        for i in 0..self.patches.len() {
+            for _ in 0..4 {
+                let Some(patch) = self.patches.get(i).copied() else { break; };
+                let Some(it) = self.heads.get(patch.label).and_then(|to| self.stretches.get(*to)) else { break; };
+                let Some(BranchPatch { kind: BranchKind::B, label, .. }) = it.code.first().and_then(|it| self.patches.get(it.patch)).copied() else { break; };
+                if label == patch.label || matches!(patch.kind, BranchKind::Adr(_)) { break; }
+                if let Some(slot) = self.patches.get_mut(i) { slot.label = label; }
+            }
+        }
+        let mut is_led_to = vec![false; self.stretches.len()];
+        // What is dropped may have been all that led to something else.
+        for _ in 0..3 {
+            is_led_to.iter_mut().for_each(|it| *it = false);
+            for (i, stretch) in self.stretches.iter().enumerate() {
+                for it in &stretch.code {
+                    if let Some(flag) = is_led_to.get_mut(self.target(it)) { *flag = true; }
+                }
+                if stretch.falls {
+                    if let Some(flag) = is_led_to.get_mut(i.wrapping_add(1)) { *flag = true; }
+                }
+            }
+            let mut is_same = true;
+            for (i, stretch) in self.stretches.iter_mut().enumerate().skip(1) {
+                if !is_led_to.get(i).copied().unwrap_or(true) && (stretch.falls || !stretch.code.is_empty()) {
+                    stretch.code.clear();
+                    stretch.falls = false;
+                    is_same = false;
+                }
+            }
+            if is_same { break; }
+        }
+        for i in 0..self.stretches.len() {
+            // The next one that has any code.
+            let mut next = i.wrapping_add(1);
+            while self.stretches.get(next).map(|it| it.code.is_empty()).unwrap_or(false) { next = next.wrapping_add(1); }
+            let Some(code) = self.stretches.get(i).map(|it| &it.code) else { continue; };
+            let Some(last) = code.last().copied() else { continue; };
+            let Some(BranchPatch { kind: BranchKind::B, label, .. }) = self.patches.get(last.patch).copied() else { continue; };
+            let is_next = |to: usize| to != NONE && to > i && to <= next;
+            if is_next(self.heads.get(label).copied().unwrap_or(NONE)) {
+                self.fall(i, next);
+                continue;
+            }
+            let Some(before) = code.len().checked_sub(2).and_then(|k| code.get(k)).copied() else { continue; };
+            let Some(patch) = self.patches.get(before.patch).copied() else { continue; };
+            if !is_next(self.target(&before)) || ends(&before, self.fixups, self.patches) { continue; }
+            let Some(kind) = inverted(patch.kind) else { continue; };
+            if let Some(slot) = self.patches.get_mut(before.patch) {
+                slot.kind = kind;
+                slot.label = label;
+            }
+            self.fall(i, next);
+        }
+    }
+
+    /// Drops the last jump of a stretch, which leads to the next one that has any code.
+    fn fall(&mut self, i: usize, next: usize) {
+        for (k, it) in self.stretches.iter_mut().enumerate().take(next).skip(i) {
+            if k == i { let _ = it.code.pop(); }
+            it.falls = true;
+        }
+    }
+}

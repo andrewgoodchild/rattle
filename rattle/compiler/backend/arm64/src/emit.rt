@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Monomorphizing ARM64 MIR function code generator.
 
@@ -2759,7 +2760,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     self.b.sub_const(RES_REG, FP, rh.depth);
                 }
                 if let Some(key) = direct {
-                    self.b.call_item(key);
+                    if key.kind == KIND_FUNCTION {
+                        let result = if !rh.is_word && rh.size > 0 { 1 << RES_REG } else { 0u32 };
+                        self.b.call_with(key, (1u32 << rcount as u32).wrapping_sub(1) | result);
+                    } else {
+                        self.b.call_item(key);
+                    }
                 } else {
                     self.b.emit(blr(X16));
                 }
@@ -2882,6 +2888,7 @@ fn overflowing(short_branches: bool, relocatable: bool) -> CodeBuf {
 /// Compile one monomorphized MIR `Function` at `callee`'s arguments into an ARM64 `CodeBuf`, or the
 /// body of one of its openings.
 #[partial]
+/// The code still needs `finish`.
 pub fn compile_function(
     types: &mut Types<'_>,
     func: &Function<'_>,
@@ -3030,8 +3037,7 @@ fn compile_body(
     ctx.b.relocatable = relocatable;
     if is_opened {
         ctx.emit_opened(&body, cursor, return_depth, levels, frame_total)?;
-        ctx.b.simplify_copies();
-        ctx.b.resolve_labels();
+        ctx.b.leave(Rest::Code);
         return Ok(ctx.b);
     }
 
@@ -3103,11 +3109,11 @@ fn compile_body(
 
     ctx.emit_body(&func.body, cursor)?;
     // An opening's body has its own code, which finds the locals in this frame.
-    if ctx.next_opening == 0 {
-        let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
-        ctx.b.promote(entry, &ranges);
-    }
-    ctx.b.simplify_copies();
-    ctx.b.resolve_labels();
+    let rest = if ctx.next_opening == 0 {
+        Rest::Locals(entry, ctx.homes.iter().map(|h| (h.depth, h.size)).collect())
+    } else {
+        Rest::Code
+    };
+    ctx.b.leave(rest);
     Ok(ctx.b)
 }

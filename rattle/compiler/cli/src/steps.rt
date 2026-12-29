@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! What each step reads and writes.
 
@@ -231,6 +232,7 @@ pub fn arm64_link(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> 
         arguments.dynamic_linker,
         effective_soname(arguments),
         limits,
+        1,
     )?;
     let outcome = if matches!(arguments.crate_type, CrateType::Staticlib) {
         disk::write(arguments.output, &image)

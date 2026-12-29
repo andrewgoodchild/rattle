@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Stateful incremental ARM64 machine-code compiler and fast Mach-O/ELF64 relinker.
 //!
@@ -1710,7 +1711,7 @@ impl Arm64Incremental {
                         };
                         let func = entry.pf.get();
                         let mut tmp = Interner::new();
-                        let buf = emit::compile_function(
+                        let mut buf = emit::compile_function(
                             &mut types,
                             &func,
                             &callee,
@@ -1721,6 +1722,7 @@ impl Arm64Incremental {
                             short_branches,
                             false,
                         )?;
+                        buf.finish();
                         let code = translate_code_buf(
                             &buf,
                             &tmp,
@@ -2617,6 +2619,7 @@ impl Arm64Incremental {
             &data_bytes,
             &imports,
             active_dylibs,
+            &[],
         )?;
         Ok(Some(image))
     }

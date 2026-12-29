@@ -1,14 +1,17 @@
-# Rattle
+# Rattle (unofficial ARM64 fork)
 
-Upstream is a research preview that is not maintained and does not take contributions. This fork takes them for the ARM64 port: see [CONTRIBUTING.md](CONTRIBUTING.md).
+> [!IMPORTANT]
+> **This is a fork, not the original Rattle.** Anthropic made [Rattle](https://github.com/anthropics/rattle), a research preview that is not maintained. [`xymoxy/rattle`](https://github.com/xymoxy/rattle) added the ARM64 port. This fork of `xymoxy/rattle` changes that port, and is not affiliated with Anthropic.
+>
+> **What has changed here:** faster ARM64 code by allocating registers over whole functions, `-O3` for C libraries, thread stacks that are freed on macOS, function names for profilers and debuggers, and a fuzzer. See [CHANGES.md](CHANGES.md) for the full list and what has been tested.
 
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.
 
 > [!NOTE]
-> **Apple Silicon macOS Port (`arm64-macos`)**: This fork adds a complete, self-hosted native Apple Silicon (`aarch64-apple-darwin`) backend, embedded AnTT formal prover (`libantt_facade.dylib`), pure-Rattle 64-bit Mach-O + SHA-256 ad-hoc code-signing emitter, and Stage 3 == Stage 4 byte-for-byte fixed-point self-hosting (while preserving upstream `--target x86_64-linux` and adding `--target aarch64-linux`). See [**`rattle/bootstrap/macos/README.md`**](rattle/bootstrap/macos/README.md) for quickstart, benchmarks, and bootstrap instructions.
+> **Apple Silicon macOS Port (`arm64-macos`)**: `xymoxy/rattle` adds a complete, self-hosted native Apple Silicon (`aarch64-apple-darwin`) backend, embedded AnTT formal prover (`libantt_facade.dylib`), pure-Rattle 64-bit Mach-O + SHA-256 ad-hoc code-signing emitter, and Stage 3 == Stage 4 byte-for-byte fixed-point self-hosting (while preserving upstream `--target x86_64-linux` and adding `--target aarch64-linux`). See [**`rattle/bootstrap/macos/README.md`**](rattle/bootstrap/macos/README.md) for quickstart, benchmarks, and bootstrap instructions.
 >
-> **Proved and tested:** AnTT proofs cover a program down to its MIR. The ARM64 machine code that this fork emits for macOS, ARM64 Linux and Android is tested, not proved; only upstream's x86-64 backend is verified to the bytes. [Details](rattle/bootstrap/macos/README.md#what-is-proved-and-what-is-tested).
+> **Proved and tested:** AnTT proofs cover a program down to its MIR. The ARM64 machine code that the port emits for macOS, ARM64 Linux and Android is tested, not proved; only upstream's x86-64 backend is verified to the bytes. [Details](rattle/bootstrap/macos/README.md#what-is-proved-and-what-is-tested).
 >
 > ![Town scene rendered natively on Apple Silicon by Rattle's 21-crate ray tracer](rattle/bootstrap/macos/assets/town.png)
 > *Anthropic's 21-crate SIMD + BVH + multi-threaded Rattle Ray Tracer (`town`), compiled natively on Apple Silicon in 8s (zero C compiler / LLVM / `ld` / `codesign`) and rendered at 976% CPU.*
@@ -18,6 +21,8 @@ Rattle is a Rust-like, dependently-typed language with the following goals:
 - **Correctness**: Rattle enables end-to-end verification of general-purpose programs, all the way down to their executable's bytes running on the target processor. It includes memory safety by default but scales up to functional correctness proofs of large systems, and it clearly states its assumptions on its environment.
 - **Fast compilation**: Rattle aims for 10x faster debug builds than Rust and fast incremental builds, with less than 100ms from an edit to a binary in incremental mode.
 - **Fast binaries**: Rattle is as expressive as Rust and is suitable for low-level systems programming, from OS kernels and drivers to language runtimes to distributed systems. It has a fully verified, self-hosted O3 backend that is competitive with LLVM O3.
+
+Except for the notes above, this README is Anthropic's, and "we" is Anthropic.
 
 We built Rattle to enable the development of high-performance, general-purpose programs with strong correctness guarantees and a relatively small trusted codebase. Our design of Rattle is intended to scale to large codebases and with increasing model intelligence, where smarter models can assist with mechanizing the proofs for increasingly complex implementations. We believe formal verification of programs is a critical technology for enabling the correct and secure development of software when LLMs write most code.
 

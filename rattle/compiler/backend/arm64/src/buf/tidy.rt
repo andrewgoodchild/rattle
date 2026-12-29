@@ -1,0 +1,1134 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes a function's code shorter, once its locals have their registers.
+//!
+//! The code is cut into stretches that are entered only at the top. A conditional branch may leave one in the middle, so a
+//! stretch goes on after a bounds check. What fails such a check is moved behind the function's other code. Then, in turn:
+//! copies, constants and addresses are put where they are used; what a register gets is computed there and not copied to
+//! it; and what nothing needs is dropped, by which registers are live over the whole function.
+//!
+//! An instruction that `effect` doesn't know may use every register. Nothing is moved across it or kept known.
+use super::{BranchKind, BranchPatch, CodeBuf, Fixup, FixupKind, KIND_DISPATCH, KIND_FUNCTION, KIND_RUNTIME, RT_OVERFLOW, RT_PANIC};
+use super::copies::{COPY, DATA, DEST, LEFT, NO_GPR, RIGHT, fields};
+use crate::arm64::*;
+
+mod route;
+mod settle;
+
+const NONE: usize = usize::MAX;
+const ALL: u32 = u32::MAX;
+/// Register 31 is SP or zero, so its bit stands for the flags.
+const FLAGS: u32 = 1 << 31;
+/// What a call keeps.
+const KEPT: u32 = 0x7ff8_0000;
+/// What locals get if they have to outlast a call. Only `settle` gives these out, and only what `usage` knows names them.
+const SAVED: u32 = 0x03f8_0000;
+/// The registers that every function keeps to itself: the thread, the image, the end of the stack, and the frame.
+const ROOTS: u32 = (1 << TLS_REG) | (1 << BASE_REG) | (1 << LIMIT_REG) | (1 << FP);
+/// What the caller may read after a return. Any result that isn't in X0 is in memory.
+const RESULTS: u32 = KEPT | 1;
+
+/// How an instruction uses registers. `THIRD` is the addend of a MADD.
+const THIRD: u32 = 64;
+const PAIR: u32 = 128;
+const INTO: u32 = 256;
+
+#[derive(Clone, Copy)]
+struct Ins {
+    word: u32,
+    /// Its place in the lists of branches and of fixups, or `NONE`.
+    patch: usize,
+    fixup: usize,
+    /// The linker writes it, so it has to stay as it is.
+    is_fixed: bool,
+    /// Where it was.
+    pc: usize,
+    /// For a load or a store far down in the frame, how far. The words that make its address come back in `join`.
+    far: u64,
+}
+
+#[derive(Drop)]
+struct Stretch {
+    code: Vec<Ins>,
+    /// Whether it goes on into the next one.
+    falls: bool,
+    live: u32,
+    /// How many bits each register may need where it starts.
+    bits: [u32; 32],
+    /// Whether it only ends the program. One branch leads to it at first, but `route` may add others.
+    is_cold: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Effect {
+    sets: u32,
+    uses: u32,
+    /// Whether it does nothing but set a register.
+    is_pure: bool,
+    is_known: bool,
+}
+
+fn bit(reg: u32) -> u32 {
+    if reg & 31 == 31 { 0 } else { 1 << (reg & 31) }
+}
+
+fn usage(w: u32) -> u32 {
+    let known = fields(w);
+    if known != 0 { return known; }
+    // BFM
+    if w & 0x7f80_0000 == 0x3300_0000 { return DEST | LEFT | INTO; }
+    // MOVK
+    if w & 0xff80_0000 == 0xf280_0000 { return DEST | INTO; }
+    // MADD and MSUB
+    if w & 0xffe0_0000 == 0x9b00_0000 { return DEST | LEFT | RIGHT | THIRD; }
+    // CLZ, RBIT and the REVs
+    if w & 0x7fff_e000 == 0x5ac0_0000 { return DEST | LEFT; }
+    // Shifts of 32 bits
+    if w & 0xffe0_f000 == 0x1ac0_2000 { return DEST | LEFT | RIGHT; }
+    // Loads and stores with an index
+    if w & 0x3fe0_ec00 == 0x3860_6800 { return DEST | LEFT | RIGHT; }
+    if w & 0x3fe0_ec00 == 0x3820_6800 { return DATA | LEFT | RIGHT; }
+    // LDP and STP of 64 bits
+    if w & 0xfe40_0000 == 0xa840_0000 { return DEST | LEFT | PAIR; }
+    if w & 0xfe40_0000 == 0xa800_0000 { return DATA | LEFT | PAIR; }
+    0
+}
+
+fn is_load(w: u32) -> bool {
+    w & 0x3fe0_0c00 == 0x3840_0000 || w & 0x3fc0_0000 == 0x3940_0000 || w & 0x3fe0_ec00 == 0x3860_6800
+}
+
+fn effect(w: u32) -> Effect {
+    let how = usage(w);
+    if how == 0 { return Effect { sets: 0, uses: !SAVED, is_pure: false, is_known: false }; }
+    if how & NO_GPR != 0 {
+        let is_fcmp = w & 0xffe0_fc00 == 0x1e60_2000 || w & 0xffe0_fc00 == 0x1e20_2000;
+        return Effect { sets: if is_fcmp { FLAGS } else { 0 }, uses: 0, is_pure: false, is_known: true };
+    }
+    let (rd, rn, rm, ra) = (w & 31, (w >> 5) & 31, (w >> 16) & 31, (w >> 10) & 31);
+    let mut sets = 0;
+    let mut uses = 0;
+    if how & DEST != 0 { sets |= bit(rd); }
+    if how & (DATA | INTO) != 0 { uses |= bit(rd); }
+    if how & LEFT != 0 { uses |= bit(rn); }
+    if how & RIGHT != 0 { uses |= bit(rm); }
+    if how & THIRD != 0 { uses |= bit(ra); }
+    if how & PAIR != 0 {
+        if how & DEST != 0 { sets |= bit(ra); } else { uses |= bit(ra); }
+        // Pre- and post-index LDP/STP (bit 23 set) write back to the base register Rn.
+        if w & 0x0080_0000 != 0 { sets |= bit(rn); }
+    }
+    // FMOV Xd/Wd, Dn/Sn reads an FP register, which is not tracked in `uses`, so it must not sink across FP writes.
+    let is_fmov_from_fp = w & 0xffff_fc00 == 0x9e66_0000 || w & 0xffff_fc00 == 0x1e26_0000;
+    let mut is_pure = how & DEST != 0 && how & PAIR == 0 && !is_fmov_from_fp;
+    if is_load(w) {
+        // Only the frame is sure to be there whether or not the code gets here.
+        is_pure = rn == FP || rn == SP;
+    }
+    let is_sum = w & 0x1f00_0000 == 0x1100_0000 || w & 0x1f00_0000 == 0x0b00_0000;
+    let is_and = w & 0x7f00_0000 == 0x6a00_0000;
+    if (is_sum && w & 0x2000_0000 != 0) || is_and {
+        sets |= FLAGS;
+        is_pure = false;
+    }
+    if w & 0xffe0_0c00 == 0x9a80_0000 || w & 0xffff_0fe0 == 0x9a9f_07e0 { uses |= FLAGS; }
+    Effect { sets, uses, is_pure, is_known: true }
+}
+
+/// The registers that an instruction reads and writes, with what is known of where it leads.
+#[partial]
+fn effect_of(it: &Ins, fixups: &[Fixup], patches: &[BranchPatch]) -> Effect {
+    if let Some(patch) = patches.get(it.patch) {
+        let uses = match patch.kind {
+            BranchKind::B => 0,
+            BranchKind::Cond(_) | BranchKind::Flags(_) => FLAGS,
+            BranchKind::Cbz(rt) | BranchKind::Cbnz(rt) => bit(rt),
+            BranchKind::Test(_) => bit(X0),
+            BranchKind::Adr(_) => ALL,
+        };
+        return Effect { sets: 0, uses, is_pure: false, is_known: true };
+    }
+    if let Some(fixup) = fixups.get(it.fixup) {
+        if let FixupKind::Branch { link } = fixup.kind {
+            let kind = fixup.target.kind;
+            if !link && kind == KIND_RUNTIME && (fixup.target.id == RT_OVERFLOW || fixup.target.id == RT_PANIC) {
+                return Effect { sets: 0, uses: 0, is_pure: false, is_known: true };
+            }
+            let uses = if kind == KIND_FUNCTION || kind == KIND_DISPATCH { fixup.reads | (1 << X16) | ROOTS } else { !SAVED };
+            return Effect { sets: 0, uses, is_pure: false, is_known: false };
+        }
+    }
+    if it.word == RET { return Effect { sets: 0, uses: RESULTS, is_pure: false, is_known: false }; }
+    if it.word & 0xffe0_001f == 0xd420_0000 { return Effect { sets: 0, uses: 0, is_pure: false, is_known: true }; }
+    let mut out = effect(it.word);
+    if it.is_fixed { out.is_pure = false; }
+    if it.far != 0 {
+        out.uses &= !bit(X15);
+        out.sets |= bit(X15);
+        out.is_pure = false;
+    }
+    out
+}
+
+/// Whether the code never gets behind this instruction.
+fn ends(it: &Ins, fixups: &[Fixup], patches: &[BranchPatch]) -> bool {
+    if let Some(patch) = patches.get(it.patch) {
+        return matches!(patch.kind, BranchKind::B);
+    }
+    if let Some(fixup) = fixups.get(it.fixup) {
+        if let FixupKind::Branch { link } = fixup.kind { return !link; }
+    }
+    it.word == RET || it.word & 0xffe0_001f == 0xd420_0000 || it.word & 0xffff_fc1f == 0xd61f_0000
+}
+
+/// The most instructions that a failure may have.
+const SHORT_FAILURE: usize = 12;
+
+/// Whether this is the last instruction of a failure, which ends the program.
+fn fails(it: &Ins, fixups: &[Fixup]) -> bool {
+    it.word & 0xffe0_001f == 0xd420_0000 || match fixups.get(it.fixup) {
+        Some(it) => matches!(it.kind, FixupKind::Branch { link: false }) && it.target.kind == KIND_RUNTIME,
+        None => false,
+    }
+}
+
+fn inverted(kind: BranchKind) -> Option<BranchKind> {
+    match kind {
+        BranchKind::Cond(c) => Some(BranchKind::Flags(c.code() ^ 1)),
+        BranchKind::Flags(code) => Some(BranchKind::Flags(code ^ 1)),
+        BranchKind::Cbz(rt) => Some(BranchKind::Cbnz(rt)),
+        BranchKind::Cbnz(rt) => Some(BranchKind::Cbz(rt)),
+        BranchKind::Test(nonzero) => Some(BranchKind::Test(!nonzero)),
+        _ => None,
+    }
+}
+
+/// The condition that says the same once both sides of a comparison are swapped.
+fn swapped(code: u32) -> Option<u32> {
+    match code {
+        0 | 1 => Some(code),
+        2 => Some(9),
+        3 => Some(8),
+        8 => Some(3),
+        9 => Some(2),
+        10 => Some(13),
+        11 => Some(12),
+        12 => Some(11),
+        13 => Some(10),
+        _ => None,
+    }
+}
+
+/// What is known of a register: which other one it is a copy of, its value, how many bits it may need, and the sum that it is.
+#[derive(Clone, Copy)]
+struct Fact {
+    version: u32,
+    copy: u32,
+    copied: u32,
+    value: Option<u64>,
+    bits: u32,
+    /// A base, an index and its shift, with the versions of the two registers.
+    sum: Option<(u32, u32, u32, u32, u32)>,
+    /// Another register with its version, and by how much that was shifted to the right.
+    high: Option<(u32, u32, u32)>,
+    /// The load that it comes from, if nothing was stored since, and the versions of the registers that lead there.
+    load: Option<(u32, u32, u32)>,
+}
+
+const UNKNOWN: Fact = Fact { version: 0, copy: 31, copied: 0, value: None, bits: 64, sum: None, high: None, load: None };
+
+#[derive(Drop)]
+struct Facts {
+    regs: Vec<Fact>,
+}
+
+impl Facts {
+    fn new() -> Facts {
+        Facts { regs: vec![UNKNOWN; 32] }
+    }
+
+    fn get(&self, reg: u32) -> Fact {
+        self.regs.get((reg & 31) as usize).copied().unwrap_or(UNKNOWN)
+    }
+
+    /// Something else is in these registers now.
+    #[partial]
+    fn forget(&mut self, sets: u32) {
+        for (i, it) in self.regs.iter_mut().enumerate() {
+            if sets & (1u32 << i) != 0 {
+                *it = Fact { version: it.version.wrapping_add(1), ..UNKNOWN };
+            }
+        }
+    }
+
+    /// Something was stored, or may have been.
+    fn stored(&mut self) {
+        self.regs.iter_mut().for_each(|it| it.load = None);
+    }
+
+    /// A load without the register that it goes to, and the versions of those that it reads.
+    fn loading(&self, w: u32) -> (u32, u32, u32) {
+        let index = if usage(w) & RIGHT != 0 { self.get((w >> 16) & 31).version } else { 0 };
+        (w & !31, self.get((w >> 5) & 31).version, index)
+    }
+
+    /// A register that has what this load would give.
+    fn loaded(&self, w: u32) -> Option<u32> {
+        let own = Some(self.loading(w));
+        self.regs.iter().position(|it| it.load == own).map(|it| it as u32)
+    }
+
+    fn source(&self, reg: u32) -> u32 {
+        let it = self.get(reg);
+        if reg != 31 && it.copy != 31 && self.get(it.copy).version == it.copied { it.copy } else { reg }
+    }
+
+    fn value(&self, reg: u32) -> Option<u64> {
+        if reg == 31 { Some(0) } else { self.get(reg).value }
+    }
+
+    fn bits(&self, reg: u32) -> u32 {
+        if reg == 31 { 0 } else { self.get(reg).bits }
+    }
+}
+
+fn replace(w: u32, shift: u32, facts: &Facts) -> u32 {
+    (w & !(31u32 << shift)) | (facts.source((w >> shift) & 31) << shift)
+}
+
+/// The value that an instruction gives, if all that it uses is known.
+fn computed(w: u32, facts: &Facts) -> Option<u64> {
+    let (rn, rm) = ((w >> 5) & 31, (w >> 16) & 31);
+    let half = ((w >> 5) & 0xffff) as u64;
+    let place = ((w >> 21) & 3).wrapping_mul(16);
+    if w & 0xff80_0000 == 0xd280_0000 { return Some(half.wrapping_shl(place)); }
+    if w & 0xff80_0000 == 0x9280_0000 { return Some(!half.wrapping_shl(place)); }
+    if w & 0xff80_0000 == 0xf280_0000 {
+        let old = facts.value(w & 31)?;
+        return Some((old & !0xffffu64.wrapping_shl(place)) | half.wrapping_shl(place));
+    }
+    if w & 0xffe0_ffe0 == mov_reg(0, 0) { return facts.value(rm); }
+    if w & 0xffe0_fc00 == and_reg(0, 0, 0) { return Some(facts.value(rn)? & facts.value(rm)?); }
+    None
+}
+
+/// Another instruction that gives the same with less, now that some of what it uses is known.
+fn folded(w: u32, facts: &Facts) -> u32 {
+    let (rd, rn, rm) = (w & 31, (w >> 5) & 31, (w >> 16) & 31);
+    // UXT of what is as short already
+    if w & 0xffff_0000 == 0xd340_0000 && rn != 31 && facts.bits(rn) <= ((w >> 10) & 63).wrapping_add(1) {
+        return mov_reg(rd, rn);
+    }
+    if let Some(value) = computed(w, facts) {
+        if value < 65536 && rd != 31 { return movz(rd, value as u32, 0); }
+    }
+    if w & 0xffc0_0000 == 0x9100_0000 && rn != 31 && rd != 31 {
+        if let Some((first, 31, offset, a, _)) = facts.get(rn).sum {
+            let total = offset.wrapping_add((w >> 10) & 4095);
+            if total < 4096 && facts.get(first).version == a { return add_imm(rd, first, total); }
+        }
+    }
+    let plain = w & 0xffe0_fc00;
+    if plain == and_reg(0, 0, 0) {
+        for (a, b) in [(rn, rm), (rm, rn)] {
+            if let Some(mask) = facts.value(b) {
+                if a != 31 && mask != 0 && mask != u64::MAX && mask & mask.wrapping_add(1) == 0 {
+                    return ubfm64(rd, a, 0, 63u32.wrapping_sub(mask.leading_zeros()));
+                }
+            }
+        }
+        return w;
+    }
+    // A remainder: what is left of a number without its high bits
+    if w & 0xffe0_8000 == 0x9b00_8000 {
+        let from = (w >> 10) & 31;
+        if let (Some((source, version, shift)), Some(by)) = (facts.get(rn).high, facts.value(rm)) {
+            if shift != 0 && source == from && facts.get(from).version == version && by == 1u64.wrapping_shl(shift) {
+                return ubfm64(rd, from, 0, shift.wrapping_sub(1));
+            }
+        }
+        return w;
+    }
+    if plain == mul(0, 0, 0) {
+        for (a, b) in [(rn, rm), (rm, rn)] {
+            if let Some(by) = facts.value(b) {
+                if a != 31 && by.is_power_of_two() { return lsl_or_move(rd, a, by.trailing_zeros()); }
+            }
+        }
+        return w;
+    }
+    let Some(value) = facts.value(rm) else { return w; };
+    if rm == 31 { return w; }
+    if plain == udiv(0, 0, 0) && rn != 31 && value.is_power_of_two() {
+        let shift = value.trailing_zeros();
+        return if shift == 0 { mov_reg(rd, rn) } else { lsr_imm(rd, rn, shift) };
+    }
+    if plain == lslv(0, 0, 0) && rn != 31 { return lsl_imm(rd, rn, (value & 63) as u32); }
+    if plain == lsrv(0, 0, 0) && rn != 31 { return lsr_imm(rd, rn, (value & 63) as u32); }
+    // Less a small number below zero is as much as more, with the same flags.
+    let below = 0u64.wrapping_sub(value);
+    if below != 0 && below < 4096 && rn != 31 && w & 0xffe0_fc1f == cmp_reg(0, 0) { return cmn_imm(rn, below as u32); }
+    // Register 31 is SP in the shorter forms.
+    if value < 4096 && rn != 31 {
+        if plain == subs_reg(0, 0, 0) { return subs_imm(rd, rn, value as u32); }
+        if rd != 31 {
+            if plain == add_reg(0, 0, 0) { return if value == 0 { mov_reg(rd, rn) } else { add_imm(rd, rn, value as u32) }; }
+            if plain == sub_reg(0, 0, 0) { return if value == 0 { mov_reg(rd, rn) } else { sub_imm(rd, rn, value as u32) }; }
+        }
+    }
+    w
+}
+
+fn lsl_or_move(rd: u32, rn: u32, shift: u32) -> u32 {
+    if shift == 0 { mov_reg(rd, rn) } else { lsl_imm(rd, rn, shift) }
+}
+
+/// A load or a store through a register that was just made of a base and an index.
+fn indexed(w: u32, facts: &Facts) -> u32 {
+    if w & 0x3f80_0000 != 0x3900_0000 { return w; }
+    let (size, place) = (w >> 30, (w >> 5) & 31);
+    let own = ((w >> 10) & 4095).wrapping_shl(size);
+    if place == 31 { return w; }
+    let Some((base, index, shift, a, b)) = facts.get(place).sum else { return w; };
+    if facts.get(base).version != a { return w; }
+    if index == 31 {
+        // Then `shift` is an offset.
+        let total = shift.wrapping_add(own);
+        let scaled = total >> size;
+        if scaled < 4096 && scaled.wrapping_shl(size) == total {
+            return (w & 0xffc0_001f) | (scaled << 10) | (base << 5);
+        }
+        return w;
+    }
+    if own != 0 { return w; }
+    if facts.get(index).version != b || (shift != size && shift != 0) { return w; }
+    let is_load = w & 0x0040_0000;
+    let scale = if shift != 0 { 0x1000 } else { 0 };
+    (size << 30) | 0x3820_6800 | is_load | scale | (index << 16) | (base << 5) | (w & 31)
+}
+
+fn sum_of(w: u32, facts: &Facts) -> Option<(u32, u32, u32, u32, u32)> {
+    let (rn, rm) = ((w >> 5) & 31, (w >> 16) & 31);
+    if rn == 31 { return None; }
+    let base = facts.get(rn).version;
+    if w & 0xffe0_0000 == 0x8b00_0000 && rm != 31 {
+        let shift = (w >> 10) & 63;
+        if let Some(value) = facts.value(rm) {
+            if value < 4096 && shift < 4 { return Some((rn, 31, (value as u32) << shift, base, 0)); }
+        }
+        return if shift < 4 { Some((rn, rm, shift, base, facts.get(rm).version)) } else { None };
+    }
+    if w & 0xffc0_0000 == 0x9100_0000 {
+        let own = (w >> 10) & 4095;
+        if let Some((first, 31, offset, a, _)) = facts.get(rn).sum {
+            if facts.get(first).version == a { return Some((first, 31, offset.wrapping_add(own), a, 0)); }
+        }
+        return Some((rn, 31, own, base, 0));
+    }
+    None
+}
+
+fn high_of(w: u32, facts: &Facts) -> Option<(u32, u32, u32)> {
+    let rn = (w >> 5) & 31;
+    if w & 0xffc0_fc00 != 0xd340_fc00 || rn == 31 { return None; }
+    Some((rn, facts.get(rn).version, (w >> 16) & 63))
+}
+
+fn bits_of(w: u32, facts: &Facts) -> u32 {
+    if let Some(value) = computed(w, facts) { return 64u32.wrapping_sub(value.leading_zeros()); }
+    let of = |reg: u32| facts.bits(reg);
+    bits_from(w, &of)
+}
+
+fn bits_from<F: Fn(u32) -> u32>(w: u32, of: &F) -> u32 {
+    let (rn, rm) = ((w >> 5) & 31, (w >> 16) & 31);
+    if w & 0xffe0_0000 == 0xd280_0000 { return 32u32.wrapping_sub(((w >> 5) & 65535).leading_zeros()); }
+    if w & 0xffe0_ffe0 == mov_reg(0, 0) { return of(rm); }
+    if w & 0xffff_0fe0 == 0x9a9f_07e0 { return 1; }
+    if w & 0xffff_0000 == 0xd340_0000 { return ((w >> 10) & 63).wrapping_add(1).min(of(rn)); }
+    // UBFX and LSR
+    if w & 0xffc0_0000 == 0xd340_0000 {
+        let (first, last) = ((w >> 16) & 63, (w >> 10) & 63);
+        if last >= first { return last.wrapping_sub(first).wrapping_add(1).min(of(rn).saturating_sub(first)); }
+    }
+    if is_load(w) { return 8u32.wrapping_shl(w >> 30); }
+    if w & 0xffe0_fc00 == and_reg(0, 0, 0) { return of(rn).min(of(rm)); }
+    if w & 0xffe0_fc00 == orr_reg(0, 0, 0) { return of(rn).max(of(rm)); }
+    64
+}
+
+/// The same instruction with another register in place of this one, as far as it reads it.
+fn renamed(w: u32, from: u32, to: u32) -> u32 {
+    let how = usage(w);
+    let mut out = w;
+    for (flag, shift) in [(LEFT, 5u32), (RIGHT, 16), (DATA, 0), (THIRD, 10)] {
+        if how & flag != 0 && (w >> shift) & 31 == from {
+            out = (out & !(31u32 << shift)) | (to << shift);
+        }
+    }
+    if how & PAIR != 0 && how & DATA != 0 && (w >> 10) & 31 == from {
+        out = (out & !(31u32 << 10)) | (to << 10);
+    }
+    out
+}
+
+#[derive(Drop)]
+struct Code<'a> {
+    stretches: Vec<Stretch>,
+    /// The stretch that each label leads to.
+    heads: Vec<usize>,
+    patches: &'a mut Vec<BranchPatch>,
+    fixups: &'a [Fixup],
+    /// Whether anything is different since this was last set to false.
+    changed: bool,
+}
+
+impl<'a> Code<'a> {
+    fn target(&self, it: &Ins) -> usize {
+        match self.patches.get(it.patch) {
+            Some(patch) => self.heads.get(patch.label).copied().unwrap_or(NONE),
+            None => NONE,
+        }
+    }
+
+    fn live_at(&self, stretch: usize) -> u32 {
+        self.stretches.get(stretch).map(|it| it.live).unwrap_or(ALL)
+    }
+
+    /// How many ways lead to each stretch: branches, and the end of the one above it.
+    #[partial]
+    fn ways(&self) -> Vec<usize> {
+        let mut ways = vec![0usize; self.stretches.len()];
+        for (i, stretch) in self.stretches.iter().enumerate() {
+            for it in &stretch.code {
+                if let Some(slot) = ways.get_mut(self.target(it)) { *slot = slot.wrapping_add(1); }
+            }
+            if stretch.falls {
+                if let Some(slot) = ways.get_mut(i.wrapping_add(1)) { *slot = slot.wrapping_add(1); }
+            }
+        }
+        ways
+    }
+
+    /// Finds the failures that are behind the other code already. `settle` puts them there, and `cut` only sees those that
+    /// a branch goes around.
+    #[partial]
+    fn find_cold(&mut self) {
+        let ways = self.ways();
+        let fixups = self.fixups;
+        for (it, ways) in self.stretches.iter_mut().zip(ways.iter()).skip(1) {
+            if it.falls || *ways != 1 || it.code.len() > SHORT_FAILURE { continue; }
+            if it.code.iter().any(|it| it.patch != NONE) { continue; }
+            if it.code.last().map(|it| fails(it, fixups)).unwrap_or(false) { it.is_cold = true; }
+        }
+    }
+
+    /// What is live behind a stretch.
+    fn live_behind(&self, i: usize) -> u32 {
+        match self.stretches.get(i) {
+            Some(it) if it.falls => self.live_at(i.wrapping_add(1)),
+            Some(it) if it.code.last().map(|it| ends(it, self.fixups, self.patches)).unwrap_or(false) => 0,
+            _ => ALL,
+        }
+    }
+
+    /// What is live before an instruction, given what is behind it.
+    fn before(&self, code: &[Ins], k: usize, mut live: u32) -> u32 {
+        let Some(it) = code.get(k) else { return ALL; };
+        if it.patch != NONE {
+            if ends(it, self.fixups, self.patches) { live = 0; }
+            live |= self.live_at(self.target(it));
+        }
+        let what = effect_of(it, self.fixups, self.patches);
+        (live & !what.sets) | what.uses
+    }
+
+    #[partial]
+    fn find_live(&mut self) {
+        for it in self.stretches.iter_mut() { it.live = 0; }
+        // For each stretch, what it reads first, what it leaves alone, and the same for its branches to other places.
+        let mut sums: Vec<(u32, u32, Vec<(usize, u32)>)> = Vec::with_capacity(self.stretches.len());
+        for stretch in &self.stretches {
+            let (mut reads, mut keeps) = (0u32, ALL);
+            let mut exits: Vec<(usize, u32)> = Vec::new();
+            for it in stretch.code.iter().rev() {
+                let what = effect_of(it, self.fixups, self.patches);
+                if it.patch != NONE {
+                    if ends(it, self.fixups, self.patches) {
+                        (reads, keeps) = (0, 0);
+                        exits.clear();
+                    }
+                    exits.push((self.target(it), ALL));
+                }
+                reads = (reads & !what.sets) | what.uses;
+                keeps = keeps & !what.sets;
+                for exit in exits.iter_mut() { exit.1 &= !what.sets; }
+            }
+            sums.push((reads, keeps, exits));
+        }
+        loop {
+            let mut is_done = true;
+            for (i, (reads, keeps, exits)) in sums.iter().enumerate().rev() {
+                let mut live = *reads | (self.live_behind(i) & *keeps);
+                for exit in exits { live |= self.live_at(exit.0) & exit.1; }
+                if let Some(it) = self.stretches.get_mut(i) {
+                    if it.live != live {
+                        it.live = live;
+                        is_done = false;
+                    }
+                }
+            }
+            if is_done { return; }
+        }
+    }
+
+    /// Finds out which registers only have short numbers where a stretch starts, whichever way leads there.
+    #[partial]
+    fn find_bits(&mut self) {
+        for (i, it) in self.stretches.iter_mut().enumerate() { it.bits = [if i == 0 { 64 } else { 0 }; 32]; }
+        let mut is_due = vec![true; self.stretches.len()];
+        loop {
+            let mut is_done = true;
+            for i in 0..self.stretches.len() {
+                match is_due.get_mut(i) {
+                    Some(it) if *it => *it = false,
+                    _ => continue,
+                }
+                let Some(stretch) = self.stretches.get(i) else { continue; };
+                let mut now = stretch.bits;
+                let mut found: Vec<(usize, [u32; 32])> = Vec::new();
+                for it in &stretch.code {
+                    if it.patch != NONE {
+                        found.push((self.target(it), now));
+                        continue;
+                    }
+                    let what = effect_of(it, self.fixups, self.patches);
+                    let sets = if what.is_known { what.sets } else { !KEPT };
+                    let how = usage(it.word);
+                    let is_plain = what.is_known && !it.is_fixed && how & DEST != 0 && how & (PAIR | INTO) == 0;
+                    let bits = if is_plain { bits_from(it.word, &|reg: u32| if reg == 31 { 0 } else { now.get((reg & 31) as usize).copied().unwrap_or(64) }) } else { 64 };
+                    for (r, slot) in now.iter_mut().enumerate() {
+                        if sets & (1u32 << r) != 0 { *slot = if r as u32 == it.word & 31 { bits } else { 64 }; }
+                    }
+                }
+                if stretch.falls { found.push((i.wrapping_add(1), now)); }
+                for (to, bits) in found {
+                    let Some(there) = self.stretches.get_mut(to) else { continue; };
+                    for (old, new) in there.bits.iter_mut().zip(bits.iter()) {
+                        if *old < *new {
+                            *old = *new;
+                            is_done = false;
+                            if let Some(it) = is_due.get_mut(to) { *it = true; }
+                        }
+                    }
+                }
+            }
+            if is_done { return; }
+        }
+    }
+
+    /// Branches on the flags where a test is only about what CSET has just made of them.
+    #[partial]
+    fn test_flags(&mut self) {
+        for stretch in &self.stretches {
+            for (k, it) in stretch.code.iter().enumerate() {
+                let (reg, nonzero) = match self.patches.get(it.patch).map(|it| it.kind) {
+                    Some(BranchKind::Test(nonzero)) => (X0, nonzero),
+                    Some(BranchKind::Cbz(rt)) => (rt, false),
+                    Some(BranchKind::Cbnz(rt)) => (rt, true),
+                    _ => continue,
+                };
+                for before in stretch.code.iter().take(k).rev() {
+                    let word = before.word;
+                    if before.patch == NONE && word & 0xffff_0fff == 0x9a9f_07e0 | reg {
+                        let code = (word >> 12) & 15;
+                        if let Some(patch) = self.patches.get_mut(it.patch) {
+                            patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
+                            self.changed = true;
+                        }
+                        break;
+                    }
+                    let what = effect_of(before, self.fixups, self.patches);
+                    if (before.patch != NONE && reg == X0) || !what.is_known || before.is_fixed || what.sets & (FLAGS | bit(reg)) != 0 { break; }
+                    // (those that `effect` says nothing of may be comparisons)
+                    if usage(word) & NO_GPR != 0 { break; }
+                }
+            }
+        }
+    }
+
+    /// Puts copies, constants and addresses where they are used.
+    #[partial]
+    fn forward(&mut self) {
+        for i in 0..self.stretches.len() {
+            let mut code = match self.stretches.get_mut(i) {
+                Some(it) => std::mem::take(&mut it.code),
+                None => continue,
+            };
+            let mut facts = Facts::new();
+            if let Some(it) = self.stretches.get(i) {
+                for (fact, bits) in facts.regs.iter_mut().zip(it.bits.iter()) { fact.bits = *bits; }
+            }
+            for k in 0..code.len() {
+                let Some(mut it) = code.get(k).copied() else { continue; };
+                let what = effect_of(&it, self.fixups, self.patches);
+                if it.patch != NONE {
+                    if self.test_source(&it, &facts) {
+                        // It is never taken.
+                        if let Some(slot) = code.get_mut(k) { *slot = Ins { patch: NONE, word: mov_reg(X0, X0), ..it }; }
+                    }
+                    continue;
+                }
+                if it.is_fixed {
+                    if what.is_known { facts.forget(what.sets); } else { facts.forget(!KEPT); }
+                    facts.stored();
+                    continue;
+                }
+                if !what.is_known {
+                    facts.forget(!KEPT);
+                    facts.stored();
+                    continue;
+                }
+                let how = usage(it.word);
+                if how & PAIR == 0 {
+                    if how & LEFT != 0 { it.word = replace(it.word, 5, &facts); }
+                    if how & RIGHT != 0 { it.word = replace(it.word, 16, &facts); }
+                    if how & DATA != 0 { it.word = replace(it.word, 0, &facts); }
+                    if how & THIRD != 0 { it.word = replace(it.word, 10, &facts); }
+                    it.word = indexed(folded(it.word, &facts), &facts);
+                    // A store of zero needs no register.
+                    if how & DATA != 0 && facts.value(it.word & 31) == Some(0) { it.word |= 31; }
+                }
+                let mut load = None;
+                if is_load(it.word) && how & PAIR == 0 {
+                    match facts.loaded(it.word) {
+                        Some(reg) => it.word = mov_reg(it.word & 31, reg),
+                        None => load = Some(facts.loading(it.word)),
+                    }
+                } else if how & DATA != 0 || how & NO_GPR != 0 {
+                    facts.stored();
+                }
+                if it.word & 0xffe0_fc1f == cmp_reg(0, 0) {
+                    let (left, right) = ((it.word >> 5) & 31, (it.word >> 16) & 31);
+                    if let Some(value) = facts.value(left) {
+                        if value < 4096 && right != 31 && self.swap(i, &code, k) {
+                            it.word = cmp_imm(right, value as u32);
+                        }
+                    }
+                }
+                let rd = it.word & 31;
+                let fact = Fact {
+                    version: 0,
+                    copy: if usage(it.word) & COPY != 0 { (it.word >> 16) & 31 } else { 31 },
+                    copied: facts.get((it.word >> 16) & 31).version,
+                    value: computed(it.word, &facts),
+                    bits: bits_of(it.word, &facts),
+                    sum: sum_of(it.word, &facts),
+                    high: high_of(it.word, &facts),
+                    load,
+                };
+                facts.forget(what.sets);
+                if how & DEST != 0 && how & PAIR == 0 && rd != 31 {
+                    if let Some(slot) = facts.regs.get_mut(rd as usize) {
+                        // A register isn't a copy or a sum of what it was before.
+                        let is_own = fact.copy == rd;
+                        let sum = fact.sum.filter(|it| it.0 != rd && it.1 != rd);
+                        let high = fact.high.filter(|it| it.0 != rd);
+                        let load = fact.load.filter(|it| (it.0 >> 5) & 31 != rd && (usage(it.0) & RIGHT == 0 || (it.0 >> 16) & 31 != rd));
+                        *slot = Fact { version: slot.version, copy: if is_own { 31 } else { fact.copy }, sum, high, load, ..fact };
+                    }
+                }
+                if let Some(slot) = code.get_mut(k) {
+                    if slot.word != it.word { self.changed = true; }
+                    *slot = it;
+                }
+            }
+            if let Some(it) = self.stretches.get_mut(i) { it.code = code; }
+        }
+    }
+
+    /// Has a branch test the register that what it tests is a copy of. It tells whether the branch is never taken.
+    fn test_source(&mut self, it: &Ins, facts: &Facts) -> bool {
+        let Some(patch) = self.patches.get_mut(it.patch) else { return false; };
+        let (reg, nonzero) = match patch.kind {
+            BranchKind::Test(nonzero) => (X0, nonzero),
+            BranchKind::Cbz(rt) => (rt, false),
+            BranchKind::Cbnz(rt) => (rt, true),
+            _ => return false,
+        };
+        if let Some(value) = facts.value(reg) {
+            if (value != 0) != nonzero {
+                self.changed = true;
+                return true;
+            }
+        }
+        let from = facts.source(reg);
+        if from != reg {
+            patch.kind = if nonzero { BranchKind::Cbnz(from) } else { BranchKind::Cbz(from) };
+            self.changed = true;
+        }
+        false
+    }
+
+    /// Turns the branch behind a comparison around, if that is all that needs the flags.
+    fn swap(&mut self, i: usize, code: &[Ins], k: usize) -> bool {
+        let Some(next) = code.get(k.wrapping_add(1)).copied() else { return false; };
+        // (`live` may be from before the last change, but no change adds a use of the flags)
+        if self.live_at(self.target(&next)) & FLAGS != 0 { return false; }
+        for j in k.wrapping_add(2).. {
+            let Some(it) = code.get(j) else {
+                let falls = self.stretches.get(i).map(|it| it.falls).unwrap_or(false);
+                if !falls || self.live_at(i.wrapping_add(1)) & FLAGS != 0 { return false; }
+                break;
+            };
+            let what = effect_of(it, self.fixups, self.patches);
+            if what.uses & FLAGS != 0 { return false; }
+            if it.patch != NONE && self.live_at(self.target(it)) & FLAGS != 0 { return false; }
+            if what.sets & FLAGS != 0 || it.fixup != NONE || ends(it, self.fixups, self.patches) { break; }
+        }
+        let Some(patch) = self.patches.get_mut(next.patch) else { return false; };
+        let code = match patch.kind {
+            BranchKind::Cond(c) => c.code(),
+            BranchKind::Flags(code) => code,
+            _ => return false,
+        };
+        let Some(code) = swapped(code) else { return false; };
+        patch.kind = BranchKind::Flags(code);
+        true
+    }
+
+    /// Drops what isn't needed, and what is only computed to be copied.
+    #[partial]
+    fn backward(&mut self) {
+        for i in 0..self.stretches.len() {
+            let mut live = self.live_behind(i);
+            let mut code = match self.stretches.get_mut(i) {
+                Some(it) => std::mem::take(&mut it.code),
+                None => continue,
+            };
+            let mut is_gone = vec![false; code.len()];
+            for k in (0..code.len()).rev() {
+                let Some(it) = code.get(k).copied() else { continue; };
+                let what = effect_of(&it, self.fixups, self.patches);
+                let is_same = it.word & 0xffe0_ffe0 == mov_reg(0, 0) && it.word & 31 == (it.word >> 16) & 31;
+                let is_useless = what.is_pure && what.sets != 0 && (what.sets & live == 0 || is_same);
+                if is_useless || self.retarget(&mut code, k, live) {
+                    if let Some(flag) = is_gone.get_mut(k) { *flag = true; }
+                    self.changed = true;
+                    // It reads nothing any more, but `retarget` may have made this register live up to where it is set now.
+                    continue;
+                }
+                live = self.before(&code, k, live);
+            }
+            let mut out = Vec::with_capacity(code.len());
+            for (k, it) in code.iter().enumerate() {
+                if !*is_gone.get(k).unwrap_or(&false) { out.push(*it); }
+            }
+            if let Some(it) = self.stretches.get_mut(i) { it.code = out; }
+        }
+    }
+
+    /// For `mov to, from` where `from` isn't needed later, has what sets `from` set `to` instead.
+    #[partial]
+    fn retarget(&self, code: &mut [Ins], k: usize, live: u32) -> bool {
+        let Some(it) = code.get(k).copied() else { return false; };
+        if it.patch != NONE || it.is_fixed || it.word & 0xffe0_ffe0 != mov_reg(0, 0) { return false; }
+        let (to, from) = (it.word & 31, (it.word >> 16) & 31);
+        if to == 31 || from == 31 || to == from || live & bit(from) != 0 { return false; }
+        if bit(from) & KEPT != 0 && from >= X26 { return false; }
+        let mut j = k;
+        loop {
+            if j == 0 { return false; }
+            j = j.wrapping_sub(1);
+            let Some(other) = code.get(j) else { return false; };
+            let what = effect_of(other, self.fixups, self.patches);
+            if !what.is_known || other.is_fixed { return false; }
+            if other.patch != NONE {
+                if ends(other, self.fixups, self.patches) { return false; }
+                if self.live_at(self.target(other)) & (bit(from) | bit(to)) != 0 || what.uses & (bit(from) | bit(to)) != 0 { return false; }
+                continue;
+            }
+            let how = usage(other.word);
+            if what.sets & bit(from) != 0 {
+                if how & (PAIR | INTO) != 0 || how & DEST == 0 { return false; }
+                break;
+            }
+            if (what.sets | what.uses) & bit(to) != 0 { return false; }
+        }
+        // The register is its own source here, so it only gets another name behind this.
+        for (at, other) in code.iter_mut().enumerate().take(k).skip(j) {
+            if at == j {
+                other.word = (other.word & !31) | to;
+            } else if other.patch == NONE {
+                other.word = renamed(other.word, from, to);
+            }
+        }
+        true
+    }
+
+    /// Moves what only a failure needs to where that is, but only if no other way leads there: that would run it too.
+    #[partial]
+    fn sink(&mut self) {
+        let ways = self.ways();
+        for i in 0..self.stretches.len() {
+            // (it looks at the code, so this comes before that is taken)
+            let mut live = self.live_behind(i);
+            let mut code = match self.stretches.get_mut(i) {
+                Some(it) => std::mem::take(&mut it.code),
+                None => continue,
+            };
+            // What is live behind each instruction.
+            let mut behind = vec![0u32; code.len()];
+            for k in (0..code.len()).rev() {
+                if let Some(slot) = behind.get_mut(k) { *slot = live; }
+                live = self.before(&code, k, live);
+            }
+            let mut is_gone = vec![false; code.len()];
+            for e in 0..code.len() {
+                let Some(exit) = code.get(e).copied() else { continue; };
+                let cold = self.target(&exit);
+                if cold == NONE || !self.stretches.get(cold).map(|it| it.is_cold).unwrap_or(false) { continue; }
+                if ways.get(cold).copied() != Some(1) { continue; }
+                let after = behind.get(e).copied().unwrap_or(ALL);
+                let own = effect_of(&exit, self.fixups, self.patches);
+                let (mut used, mut set) = (own.uses, 0);
+                let mut moved = Vec::new();
+                for k in (e.saturating_sub(12)..e).rev() {
+                    let Some(it) = code.get(k).copied() else { break; };
+                    if *is_gone.get(k).unwrap_or(&true) { continue; }
+                    let what = effect_of(&it, self.fixups, self.patches);
+                    if !what.is_known || it.is_fixed { break; }
+                    if it.patch != NONE {
+                        used |= self.live_at(self.target(&it)) | what.uses;
+                        continue;
+                    }
+                    let is_free = what.is_pure && !is_load(it.word) && usage(it.word) & INTO == 0 && what.sets != 0
+                        && what.sets & (after | used | set) == 0 && what.uses & (set | FLAGS) == 0;
+                    if is_free {
+                        moved.push(it);
+                        if let Some(flag) = is_gone.get_mut(k) { *flag = true; }
+                    } else {
+                        used |= what.uses;
+                        set |= what.sets;
+                    }
+                }
+                if !moved.is_empty() {
+                    self.changed = true;
+                    if let Some(place) = self.stretches.get_mut(cold) {
+                        moved.reverse();
+                        moved.extend_from_slice(&place.code);
+                        place.code = moved;
+                    }
+                    // Another branch may be about to move what this needs now.
+                    let mut live = 0;
+                    if let Some(place) = self.stretches.get(cold) {
+                        for k in (0..place.code.len()).rev() { live = self.before(&place.code, k, live); }
+                    }
+                    if let Some(place) = self.stretches.get_mut(cold) { place.live = live; }
+                }
+            }
+            let mut out = Vec::with_capacity(code.len());
+            for (k, it) in code.iter().enumerate() {
+                if !*is_gone.get(k).unwrap_or(&false) { out.push(*it); }
+            }
+            code = out;
+            if let Some(it) = self.stretches.get_mut(i) { it.code = code; }
+        }
+    }
+}
+
+impl CodeBuf {
+    /// Whether the passes that cut the code into stretches can do so with this.
+    #[partial]
+    pub fn can_cut(&self) -> bool {
+        let count = self.words.len();
+        if self.relocatable || !self.short_branches || count == 0 || count > 200_000 { return false; }
+        self.patches.iter().all(|it| !matches!(it.kind, BranchKind::Adr(_)) && matches!(self.labels.get(it.label), Some(Some(_))))
+    }
+
+    /// The code in stretches, and the one that each label leads to.
+    #[partial]
+    fn cut(&mut self) -> (Vec<Stretch>, Vec<usize>) {
+        let count = self.words.len();
+        let mut code: Vec<Ins> = self.words.iter().enumerate().map(|(pc, it)| Ins { word: *it, patch: NONE, fixup: NONE, is_fixed: false, pc, far: 0 }).collect();
+        for (i, it) in self.patches.iter().enumerate() {
+            if let Some(ins) = code.get_mut(it.word_idx) { ins.patch = i; }
+        }
+        for (i, it) in self.fixups.iter().enumerate() {
+            if let Some(ins) = code.get_mut(it.word_idx) {
+                ins.fixup = i;
+                ins.is_fixed = true;
+            }
+            if let FixupKind::Branch { .. } = it.kind { continue; }
+            if let Some(ins) = code.get_mut(it.word_idx.wrapping_add(1)) { ins.is_fixed = true; }
+        }
+        // The words that only make an address are dropped, and the last one stands for all.
+        let mut is_part = vec![false; count];
+        for &(first, end, depth) in &std::mem::take(&mut self.far) {
+            for k in first..end.wrapping_sub(1) {
+                if let Some(it) = is_part.get_mut(k) { *it = true; }
+            }
+            if let Some(it) = code.get_mut(end.wrapping_sub(1)) { it.far = depth; }
+        }
+        // How many branches lead to each place.
+        let mut entries = vec![0usize; count.wrapping_add(1)];
+        for it in &self.patches {
+            if let Some(Some(place)) = self.labels.get(it.label) {
+                if let Some(slot) = entries.get_mut(*place) { *slot = slot.wrapping_add(1); }
+            }
+        }
+        let mut place_of = vec![NONE; count.wrapping_add(1)];
+        let mut stretches: Vec<Stretch> = Vec::new();
+        // The failures, each with the label that is to lead to it.
+        let mut cold: Vec<(usize, Vec<Ins>)> = Vec::new();
+        let mut now: Vec<Ins> = Vec::new();
+        let mut pc = 0usize;
+        // Whether the code gets here from above.
+        let mut is_reached = true;
+        while pc <= count {
+            let is_entry = entries.get(pc).copied().unwrap_or(0) != 0;
+            if is_entry {
+                if is_reached || !now.is_empty() {
+                    stretches.push(Stretch { code: std::mem::take(&mut now), falls: is_reached, live: 0, bits: [64; 32], is_cold: false });
+                }
+                if let Some(slot) = place_of.get_mut(pc) { *slot = stretches.len(); }
+                is_reached = true;
+            }
+            let Some(it) = code.get(pc).copied() else { break; };
+            if !is_reached {
+                // Nothing leads here.
+                pc = pc.wrapping_add(1);
+                continue;
+            }
+            if let Some(end) = self.failure(&code, &entries, pc) {
+                let patch = self.patches.get(it.patch).copied();
+                if let Some(kind) = patch.and_then(|it| inverted(it.kind)) {
+                    let new = self.labels.len().wrapping_add(cold.len());
+                    if let Some(slot) = self.patches.get_mut(it.patch) {
+                        slot.kind = kind;
+                        slot.label = new;
+                    }
+                    if let Some(slot) = entries.get_mut(end) { *slot = slot.wrapping_sub(1); }
+                    now.push(it);
+                    let mut own = Vec::new();
+                    for k in pc.wrapping_add(1)..end {
+                        if is_part.get(k).copied().unwrap_or(false) { continue; }
+                        if let Some(it) = code.get(k) { own.push(*it); }
+                    }
+                    cold.push((new, own));
+                    pc = end;
+                    continue;
+                }
+            }
+            if is_part.get(pc).copied().unwrap_or(false) {
+                pc = pc.wrapping_add(1);
+                continue;
+            }
+            now.push(it);
+            if ends(&it, &self.fixups, &self.patches) {
+                stretches.push(Stretch { code: std::mem::take(&mut now), falls: false, live: 0, bits: [64; 32], is_cold: false });
+                is_reached = false;
+            }
+            pc = pc.wrapping_add(1);
+        }
+        if !now.is_empty() || is_reached {
+            stretches.push(Stretch { code: now, falls: false, live: ALL, bits: [64; 32], is_cold: false });
+        }
+        let mut heads: Vec<usize> = self.labels.iter().map(|it| match it {
+            Some(place) => place_of.get(*place).copied().unwrap_or(NONE),
+            None => NONE,
+        }).collect();
+        for (_, code) in cold {
+            heads.push(stretches.len());
+            self.labels.push(None);
+            stretches.push(Stretch { code, falls: false, live: 0, bits: [64; 32], is_cold: true });
+        }
+
+        (stretches, heads)
+    }
+
+    /// Shortens the code. It has to come after `simplify_copies` and before `resolve_labels`.
+    #[partial]
+    pub fn tidy(&mut self) {
+        if !self.can_cut() { return; }
+        // Their addresses are ordinary code by now.
+        self.far.clear();
+        let (stretches, heads) = self.cut();
+        let mut work = Code { stretches, heads, patches: &mut self.patches, fixups: &self.fixups, changed: false };
+        work.find_cold();
+        // Once the code is short, more tests can be seen to be of what was just set.
+        for _ in 0..2 {
+            for _ in 0..3 {
+                work.changed = false;
+                work.find_live();
+                work.find_bits();
+                work.forward();
+                work.test_flags();
+                work.find_live();
+                work.backward();
+                work.find_live();
+                work.sink();
+                if !work.changed { break; }
+            }
+            work.changed = false;
+            work.find_live();
+            work.route();
+            if !work.changed { break; }
+        }
+        work.straighten();
+        let Code { stretches, heads, .. } = work;
+        self.labels.resize(heads.len(), None);
+        self.join(&stretches, &heads);
+    }
+
+    /// Puts it all back in line.
+    #[partial]
+    fn join(&mut self, stretches: &[Stretch], heads: &[usize]) {
+        let mut words = Vec::with_capacity(self.words.len());
+        let mut starts = Vec::with_capacity(stretches.len());
+        let mut patches = Vec::with_capacity(self.patches.len());
+        let mut fixups = Vec::with_capacity(self.fixups.len());
+        for stretch in stretches {
+            starts.push(words.len());
+            for it in &stretch.code {
+                if let Some(patch) = self.patches.get(it.patch) {
+                    patches.push(BranchPatch { word_idx: words.len(), ..*patch });
+                }
+                if let Some(fixup) = self.fixups.get(it.fixup) {
+                    fixups.push(Fixup { word_idx: words.len(), ..*fixup });
+                }
+                if it.far != 0 {
+                    let mut left = it.far;
+                    if left >= 4096 {
+                        words.push(sub_imm12(X15, FP, (left >> 12) as u32));
+                        left &= 4095;
+                        if left != 0 { words.push(sub_imm(X15, X15, left as u32)); }
+                    } else {
+                        words.push(sub_imm(X15, FP, left as u32));
+                    }
+                }
+                words.push(it.word);
+            }
+        }
+        for (label, head) in self.labels.iter_mut().zip(heads.iter()) {
+            *label = starts.get(*head).copied();
+        }
+        self.words = words;
+        self.patches = patches;
+        self.fixups = fixups;
+    }
+
+    /// If this is a branch around a few instructions that end the program, gives where those end.
+    #[partial]
+    fn failure(&self, code: &[Ins], entries: &[usize], pc: usize) -> Option<usize> {
+        let patch = self.patches.get(code.get(pc)?.patch)?;
+        if let BranchKind::B = patch.kind { return None; }
+        let end = (*self.labels.get(patch.label)?)?;
+        if end <= pc.wrapping_add(1) || end > pc.wrapping_add(SHORT_FAILURE) { return None; }
+        for k in pc.wrapping_add(1)..end {
+            if *entries.get(k)? != 0 || code.get(k)?.patch != NONE { return None; }
+        }
+        let last = code.get(end.wrapping_sub(1))?;
+        if fails(last, &self.fixups) { Some(end) } else { None }
+    }
+}

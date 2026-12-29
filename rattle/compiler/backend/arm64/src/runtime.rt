@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Native ARM64 Darwin runtime routines, Linux->Darwin syscall adapters, and Apple Silicon
 //! AAPCS64 FFI shim adapters (for `libantt_facade.dylib`).
@@ -312,6 +313,14 @@ pub fn emit_spawn() -> CodeBuf {
     // pthread_attr_init(&attr at [SP+64])
     b.emit(add_imm(X0, SP, 64));
     b.call_import(IMP_PTHREAD_ATTR_INIT);
+    b.cbnz(X0, create_fail);
+
+    // Nothing joins the thread, so it's detached (PTHREAD_CREATE_DETACHED = 2 on Darwin).
+    // Otherwise its stack would stay mapped after its end.
+    b.emit(add_imm(X0, SP, 64));
+    b.emit(movz(X1, 2, 0));
+    b.call_import(IMP_PTHREAD_ATTR_SETDETACHSTATE);
+    b.cbnz(X0, create_fail);
 
     // Default stack = 8 MiB, min = 2 MiB, max = 16 TiB, so that rounding up can't wrap.
     b.emit(cmp_imm(X21, 0));

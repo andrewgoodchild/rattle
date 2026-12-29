@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 // Copy propagation inside straight-line stretches. Unknown encodings and
 // branch targets end a stretch. Only a register-to-register MOV can be erased.
@@ -7,14 +8,14 @@ mod doubles;
 use super::{BranchKind, BranchPatch, CodeBuf};
 use crate::arm64::*;
 
-const DEST: u32 = 1;
-const LEFT: u32 = 2;
-const RIGHT: u32 = 4;
-const DATA: u32 = 8;
-const COPY: u32 = 16;
-const NO_GPR: u32 = 32;
+pub(super) const DEST: u32 = 1;
+pub(super) const LEFT: u32 = 2;
+pub(super) const RIGHT: u32 = 4;
+pub(super) const DATA: u32 = 8;
+pub(super) const COPY: u32 = 16;
+pub(super) const NO_GPR: u32 = 32;
 
-fn fields(w: u32) -> u32 {
+pub(super) fn fields(w: u32) -> u32 {
     if w & 0xffe0_ffe0 == mov_reg(0, 0) { return DEST | RIGHT | COPY; }
     // The first source of an add/sub immediate can be SP. Never redirect SP or XZR.
     if w & 0x1f80_0000 == 0x1100_0000 || w & 0x7f80_0000 == 0x5300_0000

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Native Apple Silicon ARM64 Mach-O backend for Rattle.
 //!
@@ -87,6 +88,8 @@ use layout::{Concrete, ItemMap, Types};
 use limits::CompilationConfig;
 use mir::{Constant, Declaration, Generics, PackedDeclaration, PackedFunction, Static};
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::thread;
 
 pub(crate) fn align_up(v: u64, align: u64) -> u64 {
     let a = align.max(1);
@@ -264,6 +267,7 @@ pub fn compile_program_for_with_linker(
         None,
         limits,
         true,
+        1,
     )
 }
 
@@ -294,6 +298,7 @@ pub fn compile_program_with_crossings(
         None,
         limits,
         true,
+        1,
     )
 }
 
@@ -323,6 +328,7 @@ pub fn compile_program_with_crossings_and_linker(
         None,
         limits,
         true,
+        1,
     )
 }
 
@@ -340,6 +346,7 @@ pub fn compile_with_options(
     dynamic_linker: Option<&str>,
     soname: Option<&str>,
     limits: CompilationConfig,
+    threads: usize,
 ) -> Result<Vec<u8>, String> {
     emit_program(
         os,
@@ -354,6 +361,7 @@ pub fn compile_with_options(
         soname,
         limits,
         true,
+        threads,
     )
 }
 
@@ -381,6 +389,28 @@ fn enqueue_runtime_from_relocs(interner: &mut Interner, enc: &EncodedData) {
         }
         i = i.wrapping_add(1);
     }
+}
+
+/// Runs the last passes over all code, on so many threads. They look at one function at a time, so the result is the same.
+#[partial]
+fn finish_all(items: &mut Vec<(ItemKey, CodeBuf)>, threads: usize) {
+    let mut left: Vec<(usize, &mut CodeBuf)> = items.iter_mut().map(|it| (it.1.words.len(), &mut it.1)).collect();
+    // The longest are taken first.
+    left.sort_by_key(|it| it.0);
+    let left = Mutex::new(left);
+    let work = || loop {
+        let next = left.lock().pop();
+        match next {
+            Some((_, buf)) => buf.finish(),
+            None => break,
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..threads.min(64) {
+            scope.spawn(&work);
+        }
+        work();
+    });
 }
 
 /// Leads each dispatch to the witnesses that were found since the last time. Says whether there were
@@ -457,6 +487,7 @@ fn emit_program(
     soname: Option<&str>,
     limits: CompilationConfig,
     short_branches: bool,
+    threads: usize,
 ) -> Result<Vec<u8>, String> {
     let is_linux = matches!(os, Arm64Os::Linux);
     let armv80_atomics = matches!(cpu, Arm64Cpu::Armv80A);
@@ -523,6 +554,7 @@ fn emit_program(
     for unit in crates {
         for f in unit.functions() {
             funcs.insert(f.id().to_bits(), f.item());
+            decl_names.insert(f.id().to_bits(), f.name());
         }
         for d in unit.declarations() {
             let decl = d.item().get();
@@ -1152,6 +1184,8 @@ fn emit_program(
         }
     }
 
+    finish_all(&mut code_items, threads);
+
     for (key, targets) in &dispatches {
         let buf = dispatch::emit_dispatch(targets.as_slice(), short_branches, relocatable);
         code_items.push((*key, buf));
@@ -1243,6 +1277,7 @@ fn emit_program(
             soname,
             limits,
             false,
+            threads,
         );
     }
 
@@ -1836,6 +1871,30 @@ fn emit_program(
     } else {
         &[]
     };
+    // The names of the functions, for profilers and debuggers.
+    let mut names: Vec<ExportedSymbol> = Vec::new();
+    i = 0;
+    while i < code_items.len() {
+        if let (Some((key, buf)), Some(&rel)) = (code_items.get(i), text_rel.get(i)) {
+            let name = if key.kind == KIND_FUNCTION {
+                interner
+                    .callees
+                    .get(key.id as usize)
+                    .and_then(|callee| decl_names.get(&callee.id.to_bits()))
+                    .map(|name| String::from(name.as_str()))
+            } else {
+                Some(format!("rattle::item::{}::{}", key.kind, key.id))
+            };
+            if let Some(name) = name {
+                names.push(ExportedSymbol {
+                    name,
+                    offset: layout.text_start.wrapping_add(rel),
+                    size: buf.byte_len(),
+                });
+            }
+        }
+        i = i.wrapping_add(1);
+    }
     if is_library {
         let default_install = format!("lib{main_crate}.dylib");
         let install_name = soname.unwrap_or(default_install.as_str());
@@ -1849,6 +1908,7 @@ fn emit_program(
             &imports,
             active_dylibs,
             install_name,
+            &names,
         )?;
         return Ok(image);
     }
@@ -1861,5 +1921,6 @@ fn emit_program(
         &data_bytes,
         &imports,
         active_dylibs,
+        &names,
     )
 }

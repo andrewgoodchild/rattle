@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Makes a proved program's executable. [`executable`] ensures that its bytes are built from the
 //! verdict's crates, and [`write_built`] writes only such bytes. Two things are trusted: that what antt
@@ -131,13 +132,13 @@ pub fn arm64_image_with_crossings(
 ) -> Result<Vec<u8>, String> {
     let is_bin = matches!(arguments.crate_type, CrateType::Bin);
     let optimized = if matches!(arguments.level(), cli::arguments::Level::O3) {
-        if !is_bin {
+        if !is_bin && !matches!(arguments.crate_type, CrateType::Cdylib) {
             if arguments.refuses_fallback {
                 return Err(String::from(
-                    "error: `-O3 --no-fallback` is not yet supported with `--crate-type cdylib|staticlib`",
+                    "error: `-O3 --no-fallback` is not yet supported with `--crate-type staticlib`",
                 ));
             }
-            disk::note("note: skipping -O3 MIR passes for `--crate-type cdylib|staticlib`")?;
+            disk::note("note: skipping -O3 MIR passes for `--crate-type staticlib`")?;
             None
         } else {
             let settings = config::of(arguments).keeping_atomics();
@@ -175,6 +176,7 @@ pub fn arm64_image_with_crossings(
         arguments.dynamic_linker,
         effective_soname(arguments),
         program.limits,
+        pool.threads(),
     )
 }
 

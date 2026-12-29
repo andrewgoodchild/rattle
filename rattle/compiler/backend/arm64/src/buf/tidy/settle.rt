@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Gives registers to a function's locals. The emitter keeps each in the frame, and loads it wherever it is used.
+//!
+//! Two locals can't share a register if one is set while the other is still needed, and neither can a local and a register
+//! that the emitter uses itself. Those that are used the most, above all in loops, choose first. What is needed after a call
+//! has to be in one of the registers that calls keep.
+//!
+//! A local of eight bytes may be a pair, which is also read and written in parts. These are bits of the same register then.
+//! Its two halves are live each by itself, since a pair is often made of them one after the other.
+use super::super::CodeBuf;
+use super::super::promote::{Slot, index, slots_of};
+use super::{Code, Ins, KEPT, NONE, SAVED, Stretch, bit, effect_of, ends};
+use crate::arm64::*;
+
+/// The registers for locals in the order in which they are tried. Without a call, each up to X17 is as good as any.
+const CHOICES: [u32; 24] = [
+    X17, X15, X14, X13, X7, X6, X5, X4, X3, X2, X8, X12, X11, X10, X9, X1, X0, X19, X20, X21, X22, X23, X24, X25,
+];
+
+/// The largest frame that this looks at. Its tables grow with the square of the number of locals.
+const MOST: u64 = 1 << 18;
+
+/// The width of a slot with several.
+const PARTS: u32 = 9;
+
+/// What a register that a call must keep costs, next to one use of a local.
+const SAVING: u64 = 3;
+
+fn has(set: &[u64], i: usize) -> bool {
+    set.get(i >> 6).map(|it| *it >> (i & 63) & 1 != 0).unwrap_or(false)
+}
+
+fn put(set: &mut [u64], i: usize, is_in: bool) {
+    if let Some(it) = set.get_mut(i >> 6) {
+        let one = 1u64 << (i & 63);
+        *it = if is_in { *it | one } else { *it & !one };
+    }
+}
+
+#[derive(Drop)]
+struct Local {
+    uses: u64,
+    /// The registers that it can't have, and the other locals that have to have another one.
+    taken: u32,
+    others: Vec<u64>,
+    /// Where it comes from or goes to. With the same register there is nothing to copy.
+    near: u32,
+    reg: u32,
+    is_split: bool,
+}
+
+/// Which slots are locals here.
+#[derive(Drop)]
+struct Places {
+    frame: u64,
+    /// For each slot, the number of the local, and whether it is read or written in parts.
+    of: Vec<(usize, bool)>,
+}
+
+/// A load or a store of a local.
+#[derive(Clone, Copy)]
+struct Use {
+    local: usize,
+    load: bool,
+    width: u32,
+    /// The first of its bits in the local.
+    from: u32,
+    /// Which halves it touches, and which of these it has all of.
+    halves: [bool; 2],
+    whole: [bool; 2],
+}
+
+impl Places {
+    fn find(&self, it: &Ins) -> Option<Use> {
+        let (depth, load, width) = access(it, self.frame)?;
+        let (local, is_split) = self.of.get(index(depth)).copied()?;
+        if local == NONE { return None; }
+        let first = inside(depth);
+        let (is_low, is_all) = (first < 4, width == 3 || !is_split);
+        Some(Use {
+            local,
+            load,
+            width,
+            from: first.wrapping_mul(8),
+            halves: [is_all || is_low, is_all || !is_low],
+            whole: [is_all || (width == 2 && is_low), is_all || (width == 2 && !is_low)],
+        })
+    }
+}
+
+/// How many bytes into its slot this is.
+fn inside(depth: u64) -> u32 {
+    (0u64.wrapping_sub(depth) & 7) as u32
+}
+
+/// How deep in the frame a load or a store is, whether it is a load, and how long.
+fn access(it: &Ins, frame: u64) -> Option<(u64, bool, u32)> {
+    if it.far != 0 { return Some((it.far, it.word & 0x0040_0000 != 0, it.word >> 30)); }
+    super::super::promote::access(it.word, frame)
+}
+
+fn is_return(word: u32) -> bool {
+    word == mov_sp(SP, FP)
+}
+
+/// The halves of locals that are live before each stretch. Those of local `i` are at `2 * i` and behind.
+#[partial]
+fn live_locals(work: &Code<'_>, places: &Places, size: usize) -> Vec<Vec<u64>> {
+    let mut live: Vec<Vec<u64>> = vec![vec![0u64; size]; work.stretches.len()];
+    loop {
+        let mut is_done = true;
+        for i in (0..work.stretches.len()).rev() {
+            let Some(stretch) = work.stretches.get(i) else { continue; };
+            let mut now = behind(work, &live, i, size);
+            for it in stretch.code.iter().rev() { step(work, &live, it, places, &mut now); }
+            if let Some(old) = live.get_mut(i) {
+                if *old != now {
+                    *old = now;
+                    is_done = false;
+                }
+            }
+        }
+        if is_done { return live; }
+    }
+}
+
+fn behind(work: &Code<'_>, live: &[Vec<u64>], i: usize, size: usize) -> Vec<u64> {
+    if work.stretches.get(i).map(|it| it.falls).unwrap_or(false) {
+        if let Some(next) = live.get(i.wrapping_add(1)) { return next.clone(); }
+    }
+    vec![0u64; size]
+}
+
+/// From the locals that are live behind an instruction to those before it.
+#[partial]
+fn step(work: &Code<'_>, live: &[Vec<u64>], it: &Ins, places: &Places, now: &mut Vec<u64>) {
+    if it.patch != NONE {
+        if ends(it, work.fixups, work.patches) { now.iter_mut().for_each(|it| *it = 0); }
+        if let Some(there) = live.get(work.target(it)) {
+            for (a, b) in now.iter_mut().zip(there.iter()) { *a |= *b; }
+        }
+        return;
+    }
+    if let Some(it) = places.find(it) { mark(now, &it); }
+}
+
+fn mark(now: &mut Vec<u64>, it: &Use) {
+    for (k, (half, all)) in it.halves.iter().zip(it.whole.iter()).enumerate() {
+        let place = it.local.wrapping_mul(2).wrapping_add(k);
+        if it.load && *half { put(now, place, true); }
+        if !it.load && *all { put(now, place, false); }
+    }
+}
+
+/// Goes through the locals of which some half is in this set. One with both comes twice.
+fn each<F: FnMut(usize) + Drop>(set: &[u64], mut use_it: F) {
+    for (word, all) in set.iter().enumerate() {
+        let mut left = *all;
+        while left != 0 {
+            use_it(word.wrapping_mul(32).wrapping_add((left.trailing_zeros() >> 1) as usize));
+            left &= left.wrapping_sub(1);
+        }
+    }
+}
+
+/// How many loops each stretch is in.
+#[partial]
+fn depths(work: &Code<'_>) -> Vec<u32> {
+    let mut change = vec![0i32; work.stretches.len().wrapping_add(1)];
+    for (i, stretch) in work.stretches.iter().enumerate() {
+        for it in &stretch.code {
+            let to = work.target(it);
+            if to != NONE && to <= i {
+                if let Some(it) = change.get_mut(to) { *it = it.wrapping_add(1); }
+                if let Some(it) = change.get_mut(i.wrapping_add(1)) { *it = it.wrapping_sub(1); }
+            }
+        }
+    }
+    let mut now = 0i32;
+    change.iter().map(|it| {
+        now = now.wrapping_add(*it);
+        now.max(0) as u32
+    }).collect()
+}
+
+/// The slots that are locals which no address leads to, and that are always read and written as a whole.
+#[partial]
+fn eligible(stretches: &[Stretch], frame: u64, slots: &mut Vec<Slot>) {
+    for it in stretches.iter().flat_map(|it| it.code.iter()) {
+        // (a load into a register for numbers with a point looks the same but for one bit)
+        let is_other = it.word & 0x3f00_0000 == 0x3c00_0000 || it.word & 0x3f00_0000 == 0x3d00_0000;
+        let word = if is_other { it.word & !0x0400_0000 } else { it.word };
+        let Some((depth, _, width)) = access(&Ins { word, ..*it }, frame) else { continue; };
+        let owner = slots.get(index(depth)).map(|it| it.owner).unwrap_or(0);
+        if is_other || inside(depth).wrapping_add(1 << width) > 8 {
+            if let Some(home) = slots.get_mut(owner) { home.escapes = true; }
+            if let Some(slot) = slots.get_mut(index(depth)) { slot.ineligible = true; }
+        }
+        if let Some(slot) = slots.get_mut(index(depth)) {
+            if slot.reads == 0 { slot.width = width; }
+            slot.reads = slot.reads.wrapping_add(1);
+            // Then it is in parts.
+            if slot.width != width || depth & 7 != 0 { slot.width = PARTS; }
+        }
+    }
+}
+
+fn plain(word: u32) -> Ins {
+    Ins { word, patch: NONE, fixup: NONE, is_fixed: false, pc: NONE, far: 0 }
+}
+
+/// Saves or restores the registers from X19 on, in the 56 bytes below the pointer to the result.
+fn keep(out: &mut Vec<Ins>, count: u32, restore: bool) {
+    for i in 0u32..3 {
+        let (r, off) = (X19.wrapping_add(i.wrapping_mul(2)), (-3i64).wrapping_sub(i.wrapping_mul(2) as i64));
+        if i.wrapping_mul(2) < count {
+            out.push(plain(if restore { ldp_off(r, r.wrapping_add(1), FP, off) } else { stp_off(r, r.wrapping_add(1), FP, off) }));
+        }
+    }
+    if count == 7 { out.push(plain(if restore { ldur(Width::B64, X25, FP, -64) } else { stur(Width::B64, X25, FP, -64) })); }
+}
+
+impl CodeBuf {
+    /// `entry` is where the function has its frame, and `ranges` has the place and the size of each local.
+    #[partial]
+    pub fn settle(&mut self, entry: usize, ranges: &[(u64, u64)]) {
+        if self.variable_sp || self.frame > MOST || ranges.is_empty() { return; }
+        let frame = self.frame;
+        let mut slots = slots_of(frame, ranges, &self.escaped);
+        let (stretches, heads) = self.cut();
+        eligible(&stretches, frame, &mut slots);
+        let mut locals: Vec<Local> = Vec::new();
+        let mut places = Places { frame, of: vec![(NONE, false); slots.len()] };
+        for (i, slot) in slots.iter().enumerate() {
+            let is_open = slots.get(slot.owner).map(|it| it.escapes).unwrap_or(true);
+            if slot.owner == 0 || slot.reads == 0 || slot.ineligible || is_open { continue; }
+            let is_split = slot.width == PARTS;
+            if let Some(it) = places.of.get_mut(i) { *it = (locals.len(), is_split); }
+            locals.push(Local { uses: 0, taken: 0, others: Vec::new(), near: 0, reg: 0, is_split });
+        }
+        let count = locals.len();
+        for it in locals.iter_mut() { it.others = vec![0u64; (count >> 6).wrapping_add(1)]; }
+        let size = (count >> 5).wrapping_add(1);
+        let mut work = Code { stretches, heads, patches: &mut self.patches, fixups: &self.fixups, changed: false };
+        work.find_live();
+        let live = live_locals(&work, &places, size);
+        let depths = depths(&work);
+
+        // The stores of what nothing reads later.
+        let mut dead: Vec<Vec<usize>> = vec![Vec::new(); work.stretches.len()];
+        for i in 0..work.stretches.len() {
+            let Some(stretch) = work.stretches.get(i) else { continue; };
+            let mut now = behind(&work, &live, i, size);
+            let mut regs = work.live_behind(i);
+            let worth = 1u64 << depths.get(i).copied().unwrap_or(0).min(6).wrapping_mul(3);
+            let worth = if stretch.is_cold { 0 } else { worth };
+            for k in (0..stretch.code.len()).rev() {
+                let Some(it) = stretch.code.get(k) else { continue; };
+                let what = effect_of(it, work.fixups, work.patches);
+                // A call may change these. So may what isn't known here, which is about registers of the emitter's own.
+                let is_plain = it.patch != NONE || what.is_known;
+                let mut sets = if is_plain { what.sets } else { !KEPT };
+                let mut own = NONE;
+                if let (NONE, Some(at)) = (it.patch, places.find(it)) {
+                    let local = at.local;
+                    let first = local.wrapping_mul(2);
+                    let is_needed = at.halves.iter().enumerate().any(|(k, half)| *half && has(&now, first.wrapping_add(k)));
+                    if !at.load && !is_needed {
+                        if let Some(it) = dead.get_mut(i) { it.push(k); }
+                        continue;
+                    }
+                    // Part of a pair isn't the pair, so the register that gets it can't be the pair's.
+                    let is_part = at.load && !(at.whole[0] && at.whole[1]);
+                    if !is_part { own = local; }
+                    let rt = it.word & 31;
+                    if !at.load {
+                        // It is set here, while the others and these registers are needed. The one that it comes from
+                        // has the same in it.
+                        let same = if at.width == 3 { bit(rt) } else { 0 };
+                        if let Some(it) = locals.get_mut(local) { it.taken |= regs & !same & !SAVED; }
+                        each(&now, |other| {
+                            if other == local { return; }
+                            if let Some(it) = locals.get_mut(other) { put(&mut it.others, local, true); }
+                            if let Some(it) = locals.get_mut(local) { put(&mut it.others, other, true); }
+                        });
+                    }
+                    if let Some(it) = locals.get_mut(local) {
+                        it.uses = it.uses.saturating_add(worth);
+                        if !is_part { it.near |= bit(rt); }
+                    }
+                    // If it stays in the frame, a place far down there still goes through X15.
+                    if !at.load { sets = if it.far != 0 { bit(X15) } else { 0 }; }
+                }
+                if sets != 0 {
+                    each(&now, |other| {
+                        if other == own { return; }
+                        if let Some(it) = locals.get_mut(other) { it.taken |= sets; }
+                    });
+                }
+                step(&work, &live, it, &places, &mut now);
+                regs = work.before(&stretch.code, k, regs);
+            }
+        }
+
+        // All that writes to the frame is seen here. So what seems to be read before it is set never is, on any way that the
+        // program can take: it is the part of an `Option` that `None` leaves out, say.
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_by_key(|it| u64::MAX.wrapping_sub(locals.get(*it).map(|it| it.uses).unwrap_or(0)));
+        let mut saved = 0u32;
+        let has_entry = work.stretches.iter().any(|it| it.code.iter().any(|it| it.pc == entry));
+        for it in order {
+            let Some(local) = locals.get(it) else { continue; };
+            let mut taken = local.taken | if has_entry { 0 } else { SAVED };
+            for (word, set) in local.others.iter().enumerate() {
+                let mut left = *set;
+                while left != 0 {
+                    let other = word.wrapping_mul(64).wrapping_add(left.trailing_zeros() as usize);
+                    left &= left.wrapping_sub(1);
+                    if let Some(it) = locals.get(other) {
+                        if it.reg != 0 { taken |= 1 << (it.reg & 31); }
+                    }
+                }
+            }
+            let mut found = None;
+            for reg in CHOICES {
+                // X0 stands for none.
+                if reg == X0 || taken & bit(reg) != 0 { continue; }
+                if local.near & bit(reg) != 0 && bit(reg) & SAVED == 0 {
+                    found = Some(reg);
+                    break;
+                }
+                if found.is_none() { found = Some(reg); }
+            }
+            let Some(reg) = found else { continue; };
+            if bit(reg) & SAVED != 0 {
+                let needed = reg.wrapping_sub(X19).wrapping_add(1);
+                if needed > saved {
+                    if local.uses < SAVING { continue; }
+                    saved = needed;
+                }
+            }
+            if let Some(local) = locals.get_mut(it) { local.reg = reg; }
+        }
+
+        for (i, stretch) in work.stretches.iter_mut().enumerate() {
+            let mut out: Vec<Ins> = Vec::with_capacity(stretch.code.len().wrapping_add(4));
+            // (the last one comes first in the list)
+            let mut dead = dead.get_mut(i).map(|it| std::mem::take(it)).unwrap_or(Vec::new());
+            for (k, it) in stretch.code.iter().enumerate() {
+                if it.pc == entry && saved != 0 {
+                    keep(&mut out, saved, false);
+                }
+                if dead.last() == Some(&k) {
+                    let _ = dead.pop();
+                    continue;
+                }
+                if is_return(it.word) && it.patch == NONE && saved != 0 { keep(&mut out, saved, true); }
+                if let (NONE, Some(at)) = (it.patch, places.find(it)) {
+                    let (reg, is_split) = locals.get(at.local).map(|it| (it.reg, it.is_split)).unwrap_or((0, false));
+                    if reg != 0 {
+                        let rt = it.word & 31;
+                        let last = 8u32.wrapping_shl(at.width).wrapping_sub(1);
+                        let word = if !is_split || at.width == 3 {
+                            if at.load { mov_reg(rt, reg) } else { uxt(Width::from_bytes(1u64 << at.width), reg, rt) }
+                        } else if at.load {
+                            ubfm64(rt, reg, at.from, at.from.wrapping_add(last))
+                        } else {
+                            bfm64(reg, rt, 0u32.wrapping_sub(at.from) & 63, last)
+                        };
+                        out.push(Ins { word, far: 0, ..*it });
+                        continue;
+                    }
+                }
+                out.push(*it);
+            }
+            stretch.code = out;
+        }
+        let Code { stretches, heads, .. } = work;
+        self.join(&stretches, &heads);
+    }
+}

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified in 2026 by andrewgoodchild: see CHANGES.md.
 
 //! Fast single-pass ARM64 instruction buffer with O(1) labels, link-time fixups, and memory helpers.
 
@@ -7,6 +8,7 @@ use crate::arm64::*;
 
 mod copies;
 mod promote;
+mod tidy;
 
 /// A symbolic item in the linked Mach-O image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,7 +73,12 @@ pub struct Fixup {
     pub word_idx: usize,
     pub target: ItemKey,
     pub kind: FixupKind,
+    /// For a call, which of X0 to X8 and X14 the other function may read, with a bit for each.
+    pub reads: u32,
 }
+
+/// What a call may read if nothing more is known: arguments, the place for the result, and a table.
+pub const ANY_ARGUMENTS: u32 = 0x1ff | (1 << X14);
 
 #[derive(Clone, Copy)]
 enum BranchKind {
@@ -109,10 +116,43 @@ pub struct CodeBuf {
     after_label: usize,
     // Frame addresses materialized by the emitter may be used indirectly.
     escaped: Vec<u64>,
+    /// Loads and stores of the frame that take several words, by their first word and the one after them, with the depth.
+    far: Vec<(usize, usize, u64)>,
     variable_sp: bool,
+    /// What `finish` still has to do.
+    rest: Rest,
+}
+
+/// The last passes over a function's code need nothing else, so they can run beside those of other functions.
+#[derive(Drop)]
+pub enum Rest {
+    Nothing,
+    /// To simplify the code.
+    Code,
+    /// To find registers for the locals too, which are used from this word on. They are at these depths, with these sizes.
+    Locals(usize, Vec<(u64, u64)>),
 }
 
 impl CodeBuf {
+    pub fn leave(&mut self, rest: Rest) {
+        self.rest = rest;
+    }
+
+    /// Runs the passes that were left for later.
+    #[partial]
+    pub fn finish(&mut self) {
+        match std::mem::replace(&mut self.rest, Rest::Nothing) {
+            Rest::Nothing => return,
+            Rest::Code => {}
+            Rest::Locals(entry, ranges) => {
+                if self.can_cut() { self.settle(entry, &ranges); } else { self.promote(entry, &ranges); }
+            }
+        }
+        self.simplify_copies();
+        self.tidy();
+        self.resolve_labels();
+    }
+
     pub fn new() -> Self {
         CodeBuf {
             words: Vec::new(),
@@ -124,7 +164,9 @@ impl CodeBuf {
             frame: 0,
             after_label: 0,
             escaped: Vec::new(),
+            far: Vec::new(),
             variable_sp: false,
+            rest: Rest::Nothing,
         }
     }
 
@@ -269,6 +311,7 @@ impl CodeBuf {
             word_idx,
             target,
             kind: FixupKind::U32Offset { rd, addend },
+            reads: ANY_ARGUMENTS,
         });
     }
 
@@ -283,6 +326,7 @@ impl CodeBuf {
                 word_idx,
                 target,
                 kind: FixupKind::AdrpAdd { rd, addend },
+                reads: ANY_ARGUMENTS,
             });
         } else {
             self.load_item_offset(rd, target, addend);
@@ -293,7 +337,7 @@ impl CodeBuf {
     fn branch_to(&mut self, target: ItemKey, link: bool) {
         if self.short_branches {
             let word_idx = self.words.len();
-            self.fixups.push(Fixup { word_idx, target, kind: FixupKind::Branch { link } });
+            self.fixups.push(Fixup { word_idx, target, kind: FixupKind::Branch { link }, reads: ANY_ARGUMENTS });
             self.emit(0);
         } else {
             self.load_item_addr(X16, target, 0);
@@ -307,6 +351,12 @@ impl CodeBuf {
 
     pub fn call_item(&mut self, target: ItemKey) {
         self.branch_to(target, true);
+    }
+
+    /// The same for a function that gets these registers and no others.
+    pub fn call_with(&mut self, target: ItemKey, reads: u32) {
+        self.call_item(target);
+        if let Some(it) = self.fixups.last_mut() { it.reads = reads; }
     }
 
     /// Call GOT import slot `slot` via `BaseReg + imports_start + 8 * slot` (or `BL ext_sym` in relocatable ELF mode).
@@ -323,6 +373,7 @@ impl CodeBuf {
                     extra: 0,
                 },
                 kind: FixupKind::CallExt,
+                reads: ANY_ARGUMENTS,
             });
             return;
         }
@@ -428,6 +479,19 @@ impl CodeBuf {
         true
     }
 
+    /// A load or a store through X15, which first gets a place far below `base`.
+    fn far_at(&mut self, base: u32, off: i64, word: u32) {
+        let depth = 0i64.wrapping_sub(off) as u64;
+        let (first, escaped) = (self.words.len(), self.escaped.len());
+        self.sub_const(X15, base, depth);
+        self.emit(word);
+        if self.frame != 0 && base == FP {
+            // No address is left in a register for others to use.
+            self.escaped.truncate(escaped);
+            self.far.push((first, self.words.len(), depth));
+        }
+    }
+
     /// Load `w` bytes from `[base + off]` into `rt` (uses X15 as scratch for large/unaligned offsets).
     pub fn load_at(&mut self, w: Width, rt: u32, base: u32, off: i64) {
         if let Some(offset) = self.stack_offset(w, base, off) {
@@ -450,8 +514,7 @@ impl CodeBuf {
             self.add_const(X15, base, off as u64);
             self.emit(ldr_uoff(w, rt, X15, 0));
         } else {
-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
-            self.emit(ldr_uoff(w, rt, X15, 0));
+            self.far_at(base, off, ldr_uoff(w, rt, X15, 0));
         }
     }
 
@@ -471,8 +534,7 @@ impl CodeBuf {
             self.add_const(X15, base, off as u64);
             self.emit(str_uoff(w, rt, X15, 0));
         } else {
-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
-            self.emit(str_uoff(w, rt, X15, 0));
+            self.far_at(base, off, str_uoff(w, rt, X15, 0));
         }
     }
 
