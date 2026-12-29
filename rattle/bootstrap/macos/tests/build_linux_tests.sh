@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified in 2026 by andrewgoodchild: see CHANGES.md.
 # Builds the ARM64 Linux test programs on this Mac, for run_linux_tests.sh to run on ARM64 Linux.
 # Usage: build_linux_tests.sh [OUT]   (OUT defaults to build/linux; RATTLE and THREADS can be set)
 set -euo pipefail
@@ -56,6 +57,15 @@ build dyn_suite "$dynamic/src/main.rt" dyn_musl-baseline --baseline --image '$OR
 build dyn_suite "$dynamic/src/main.rt" dyn_musl-o3 -O3 --whole-program --no-fallback \
   --image '$ORIGIN/libdyn_test.so' --dynamic-linker /lib/ld-musl-aarch64.so.1
 cp "$dynamic/libdyn_test.c" "$OUT/"
+
+# Function pointers between our code and C's, with glibc.
+pointers=$TESTS/c_pointers
+for program in main own qsort imports; do
+  build app "$pointers/src/$program.rt" "c_$program-baseline" --baseline --image '$ORIGIN/libabi.so'
+  build app "$pointers/src/$program.rt" "c_$program-o3" -O3 --whole-program --no-fallback \
+    --image '$ORIGIN/libabi.so'
+done
+cp "$pointers/abi.c" "$OUT/"
 
 echo "== proved_demo"
 ./bootstrap/macos/rattle-macos prove "$TESTS/proved_demo/proved_demo.rt" -o "$OUT/proved_demo" \

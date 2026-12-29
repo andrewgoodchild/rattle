@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Modified in 2026 by andrewgoodchild: see CHANGES.md.
 # Runs the programs that build_linux_tests.sh built, on ARM64 Linux, and checks their exit codes.
 # Run it from the folder of the programs. It needs gcc, and docker for the musl programs.
 set -uo pipefail
@@ -24,6 +25,18 @@ expect() {
   fi
 }
 
+# prints TEXT PROGRAM
+prints() {
+  local text got=0
+  text=$(timeout 120 "$2") || got=$?
+  if [ "$got" = 0 ] && [ "$(echo $text)" = "$1" ]; then
+    echo "[PASS] $2: $1"
+  else
+    echo "[FAIL] $2: exit $got, printed '$text', expected '$1'"
+    failed=1
+  fi
+}
+
 for level in baseline o3; do
   echo "== $level"
   RATTLE_ARM64_TEST=verified_ok expect 0 "./suite-$level" alpha beta42
@@ -45,6 +58,14 @@ echo "== glibc"
 gcc -shared -fPIC -O2 -Wall -Wextra -o libdyn_test.so libdyn_test.c
 for level in baseline o3; do
   RATTLE_DYN_ENV=dynamic_ok expect 0 "./dyn_glibc-$level" dynarg
+done
+
+gcc -shared -fPIC -O2 -Wall -Wextra -pthread -o libabi.so abi.c
+for level in baseline o3; do
+  expect 42 "./c_main-$level"
+  prints 42 "./c_own-$level"
+  prints "1 2 3 4" "./c_qsort-$level"
+  prints "4 4 4 4 97 98 99" "./c_imports-$level"
 done
 
 echo "== musl"

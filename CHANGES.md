@@ -29,17 +29,24 @@ Anthropic's [ray tracer](rattle/examples/ray_tracer/README.md) at `-O3` takes 8 
 **C libraries**
 
 - `--crate-type cdylib` gets the `-O3` MIR passes. `staticlib` still doesn't.
+- `extern "C" fn` pointers work in both directions: Rattle code can call one that C gave it, and a pointer to one of C's own functions, such as `strlen`, can be called, kept or passed on. Before, neither compiled. An enum without fields goes to and from C as a number. The tests and the way C sees these enums are from [`disturbing/rattled`](https://github.com/disturbing/rattled) (commit `7ee74ad2d`).
 
 **Tests**
 
 - [`arm64_fuzz`](rattle/bootstrap/macos/tests/arm64_fuzz/run_tests.py) compares random programs with an interpreter, and runs in CI.
+- [`c_pointers`](rattle/bootstrap/macos/tests/c_pointers/src/main.rt) checks function pointers against code from a C compiler.
 - [`cold_paths`](rattle/bootstrap/macos/tests/cold_paths/src/main.rt) is a regression test for the new passes.
 
 The language, its logic and library, AnTT, the x86-64 backend and the x86 model are as in `xymoxy/rattle`.
 
 ## What is proved and tested
 
-Nothing that this fork adds is proved. AnTT's proofs cover a program down to its MIR, and all ARM64 code after that is only tested. On macOS, the compiler rebuilds itself byte for byte with these changes, and the tests pass. They have not been run on ARM64 Linux or Android yet.
+Nothing that this fork adds is proved. AnTT's proofs cover a program down to its MIR, and all ARM64 code after that is only tested. On macOS, the compiler rebuilds itself byte for byte with these changes, and the tests pass. The ARM64 Linux tests pass in CI, but the ones for function pointers have not run there yet. Nothing has been run on Android.
+
+Two cases don't work when C calls a Rattle function. They didn't in `xymoxy/rattle` either:
+
+- On any thread but the main one, the function uses the main thread's `thread_local!` values. The heap has some of these, so a function that allocates can crash the program there.
+- The function needs a stack with well over 384 KiB left. On a smaller one it can crash.
 
 ## License
 
